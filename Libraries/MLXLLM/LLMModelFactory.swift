@@ -74,6 +74,10 @@ public enum LLMTypeRegistry {
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
         "qwen3_8_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
         "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
+        // Qwen4 MoE checkpoint (qwen4_moe) support // wangqi modified 2026-12-04
+        // Qwen4-35B-A3B (Qwen4MoeForConditionalGeneration) ships the qwen4_exp text stack under
+        // `text_config`; mlx-lm PR #2140 maps it to qwen4_exp too.
+        "qwen4_moe": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
         "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
         "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
         "minicpm": create(MiniCPMConfiguration.self, MiniCPMModel.init),

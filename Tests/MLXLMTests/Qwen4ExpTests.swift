@@ -103,6 +103,14 @@ final class Qwen4ExpTests: XCTestCase {
         XCTAssertEqual(model.reasoningConfig, QwenReasoningProtocol.tagged)
     }
 
+    // Qwen4 MoE checkpoint (qwen4_moe) support // wangqi modified 2026-12-04
+    func testRegistryCreatesModelForQwen4MoECheckpoint() async throws {
+        let model = try await LLMTypeRegistry.shared.createModel(
+            configuration: try configurationData(), modelType: "qwen4_moe")
+        XCTAssertTrue(model is Qwen4ExpModel)
+        XCTAssertEqual(model.toolCallFormat, .xmlFunction)
+    }
+
     func testConfigurationDefaults() throws {
         let text = try configuration().text
         XCTAssertEqual(text.eosTokenId, 1)
