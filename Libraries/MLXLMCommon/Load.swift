@@ -400,21 +400,32 @@ private func conventionalWeightURLs(in present: [URL]) -> [URL] {
 
 ///
 /// Fork-local: a directory that cannot be listed (missing, deleted, or permission denied) is
-/// reported as ``ModelLoadError/directoryNotAccessible`` rather than silently becoming an empty
-/// list, which upstream only surfaces much later as an opaque weight-mismatch failure. This is the
-/// same guard the fork carried against the pre-PR #408 force-unwrapped enumerator.
+/// reported as ``ModelLoadError/directoryNotAccessible`` rather than as a raw Cocoa error, which
+/// upstream only surfaces as an opaque file-system failure. This is the same guard the fork
+/// carried against the pre-PR #408 force-unwrapped enumerator.
 /// wangqi modified 2026-03-31 / 2026-07-14 / 2026-08-31
+// Listing goes through upstream's symlink-resolving contentsOfModelDirectory (d06a727); the
+// fork's directoryNotAccessible mapping is kept on top. // wangqi modified 2026-12-04
 private func topLevelSafetensorURLs(in modelDirectory: URL) throws -> [URL] {
-    guard
-        let contents = try? FileManager.default.contentsOfDirectory(
-            at: modelDirectory, includingPropertiesForKeys: nil)
-    else {
+    let contents: [URL]
+    do {
+        contents = try contentsOfModelDirectory(modelDirectory)
+    } catch {
         throw ModelLoadError.directoryNotAccessible(modelDirectory)
     }
     return
         contents
         .filter { $0.pathExtension == "safetensors" }
         .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        .map { modelDirectory.appendingPathComponent($0.lastPathComponent) }
+}
+
+func contentsOfModelDirectory(
+    _ directory: URL, includingPropertiesForKeys keys: [URLResourceKey]? = nil,
+    options: FileManager.DirectoryEnumerationOptions = []
+) throws -> [URL] {
+    try FileManager.default.contentsOfDirectory(
+        at: directory.resolvingSymlinksInPath(), includingPropertiesForKeys: keys, options: options)
 }
 
 /// Load model weights.
