@@ -1902,7 +1902,9 @@ private final class Inkling2Vision: Module {
 
 /// Inkling 2 Mini and Inkling 2 Small: a multimodal mixture-of-experts model whose text stack
 /// can run its middle layers several times per token.
-public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
+public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
+    InputOnlyEmbeddingsProviding
+{
     @ModuleInfo(key: "language_model") private var languageModel: Inkling2TextModel
     @ModuleInfo(key: "vision_tower") private var visionTower: Inkling2VisionModel?
     @ModuleInfo(key: "lm_head") private var lmHead: Linear
@@ -1927,6 +1929,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
         return text.layerVisits.map { text.isSliding($0) ? text.slidingKVHeads : text.kvHeads }
     }
     public var kvCacheStart: KVCacheStart { .deferred }
+    public var inputOnlyEmbeddings: [Embedding] { [languageModel.embedTokens] }
 
     public init(_ config: Inkling2Configuration) {
         self.config = config
@@ -2127,6 +2130,10 @@ extension Inkling2: LoRAModel {
     }
 }
 
+/// ``Inkling2/prepare(_:cache:state:prefill:)`` already collects and concatenates drafter
+/// features across prefill chunks, so speculative prompt prefill can keep the caller's chunking.
+extension Inkling2: MTPChunkedPromptPrefillModel {}
+
 extension Inkling2: ModelComponentsProviding {
     public var modelComponents: [ModelComponent: [CheckpointComponent]] {
         Inkling2Checkpoint.components
@@ -2148,25 +2155,5 @@ extension Inkling2 {
     /// The vocabulary head before soft-capping, over the padded vocabulary.
     func vocabularyLogits(_ hidden: MLXArray) -> MLXArray {
         lmHead(hidden)
-    }
-}
-
-// MARK: - Drafter registration
-
-/// Registers the DSpark drafter that Inkling 2 checkpoints carry in `mtp.safetensors`.
-///
-/// The drafter loads from the target's own directory: its `config.json` holds the `mtp_config`.
-public enum Inkling2DSparkRegistration {
-    public static func register() async {
-        for modelType in ["inkling2", "inkling2_loop"] {
-            await MTPDrafterTypeRegistry.visionLanguage.registerModelType(
-                modelType,
-                creator: { data in
-                    let configuration = try JSONDecoder.json5().decode(
-                        Inkling2DSparkConfiguration.self, from: data)
-                    try configuration.validateModelConfiguration()
-                    return Inkling2DSparkDraftModel(configuration)
-                })
-        }
     }
 }
