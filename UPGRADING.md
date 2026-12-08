@@ -3,7 +3,7 @@
 Records the current pinned state of the three self-managed MLX repos so a future upgrade knows exactly what it is
 starting from. Update this file on every upgrade (it is part of the `thirdparty-upgrade` skill's `mlx` deliverables).
 
-**Last updated:** 2026-11-27
+**Last updated:** 2026-12-08
 
 > These three are **independent local git repos** under `thirdparty/` (not app submodules). The app
 > (`AIAssistant.xcodeproj`) wires them as local SwiftPM packages; a root-level `XCLocalSwiftPackageReference` for
@@ -16,7 +16,7 @@ starting from. Update this file on every upgrade (it is part of the `thirdparty-
 
 | Repo | Remote (origin) | Branch | HEAD | Role |
 |------|-----------------|--------|------|------|
-| `thirdparty/mlx-swift-lm` | `wangqi/mlx-swift-lm` | `main` (= `tag-20261204`) | see the 2026-12-04 history row (merge `5044756` + docs) | LLM/VLM layer (the package upgraded every 7-10 days) |
+| `thirdparty/mlx-swift-lm` | `wangqi/mlx-swift-lm` | `main` (= `tag-20261208`) | see the 2026-12-08 history row (merges `259118c` + `280d83b` + docs) | LLM/VLM layer (the package upgraded every 7-10 days) |
 | `thirdparty/mlx-swift`    | `wangqi/mlx-swift` (+ `upstream` = `ml-explore/mlx-swift`) | `main` (= `prism-1bit-0.33.0`) | `02a4a944` | Swift API + vendored mlx-core; carries the PrismML patch |
 | `thirdparty/mlx`          | `wangqi/mlx` (+ `prism` = `PrismML-Eng/mlx`, `upstream` = `ml-explore/mlx`) | `main` (= `prism-1bit-0.32.4`) | `743ae9056` | mlx-core C++ fork; holds the PrismML bias-free (`affine_sym`) patch |
 
@@ -27,7 +27,7 @@ previous branches (`prism-1bit-0.32.3` @ `2a7e24b`, `prism-1bit-0.32.2` @ `7591f
 `37b3ca1`, `prism-1bit-0.31.1` @ `48db7fe5`) are kept for rollback.
 
 ### Engine version surfaced in the app
-- `LocalModelEngineInfo.mlxSwiftInfo.version` = `"20261204"` (`views/settings/models/LocalModelAboutView.swift`).
+- `LocalModelEngineInfo.mlxSwiftInfo.version` = `"20261208"` (`views/settings/models/LocalModelAboutView.swift`).
 
 ---
 
@@ -395,6 +395,7 @@ regression on the next merge.
 | 2026-11-13 | `tag-20261113` (merge `c041e0e`) | `0.33.0` (`7ede4fd6`) / `v0.32.4` (`36969c094`) | No version move — PrismML patch unaffected. 25 upstream PRs (LFM3 #750, LFM2.5 #528, MiniCPM5 tool parser #637, MTP speculative decoding #581/#724/#774, mid-turn steering #608, VLM float32 fix #766). Fork: LFM2 patches absorbed by #528, own MiniCPM5 parser replaced by upstream's plus an end-of-stream flush fix, `generateRecordingTokens` keeps its token-id return over #581's recorder. Gate: generate 27/0/0, tool-call 19/0/2 of 21, reasoning 21/0/0, no REGRESSED; both app schemes build. |
 | 2026-11-27 | `tag-20261127` (merge `6863829`) | `0.33.0` (`7ede4fd6`) / `v0.32.4` (`36969c094`) | No version move — PrismML patch unaffected. 29 upstream commits (Bonsai 2 / 2.5 Hadamard-rotated checkpoints #835, rotating-cache rewind reserve #727, Qwen 3.5 unclosed-parameter tool calls, Qwen VL resize parity, GLM-OCR small-image upscale, LFM3 `validate(tokenizer:)`). One conflict: `ChatSession.swift` restoreCheckpoint now uses the fork's rank-preserving `reducedInput`. **Forced dependency:** LFM3's tokenizer check needs swift-transformers #397/#398, so `wangqi/swift-transformers` moved 1.2.0 → 1.4.0 (`8ea05e0`, platforms patch kept in both manifests; yyjson 0.12.0 → 0.13.0 in the app's Package.resolved). Gate: `swift test` 130 pass, both app schemes build, regression generate 28/0/0 iOS + 31/0/0 Mac, tool-call 18/0/2 iOS + 19/0/2 Mac, reasoning 20/0/0 iOS + 21/0/0 Mac, no REGRESSED; FLUX.2 prompt encoder 13/13. |
 | 2026-12-04 | `tag-20261204` (merge `5044756`) | `0.33.0` (`7ede4fd6`) / `v0.32.4` (`36969c094`) | No version move — PrismML patch unaffected. 31 upstream commits (Qwen4Exp #818, Inkling 2 #821, LFM3-VL #781, Ripple-65B #789, Qwen3 rerankers #676, KVCacheStart #858/#704, TurboQuant fused-SDPA prefill #717, compiled SwiGLU #854/#863, speculative drafter registry #825/#837, GenerationEstimator #748/#852). Conflicts: `ChatSession.swift` — upstream `promptSuffix(from:)` absorbs the fork's `reducedInput` (dropped); `Load.swift` — upstream symlink-resolving `contentsOfModelDirectory` kept, errors still mapped to `ModelLoadError.directoryNotAccessible`. **Fork patch:** `"qwen4_moe"` → Qwen4Exp in `LLMModelFactory.swift` (`20989ed`, `Qwen4ExpTests.testRegistryCreatesModelForQwen4MoECheckpoint`) so unsloth's Qwen4-35B-A3B MLX 4-bit loads (Mac only, no catalogue row). Gate: `swift test` 130 pass, both app schemes build, regression generate 27/0/0 iOS + 31/0/0 Mac, tool-call 17/0/2 iOS + 19/0/2 Mac, reasoning 19/0/0 iOS + 21/0/0 Mac, all identical to baseline; Qwen4-35B-A3B generate + tool-call PASS on the Mac test host. |
+| 2026-12-08 | `tag-20261208` (merge `259118c` + PR merge `280d83b`) | `0.33.0` (`7ede4fd6`) / `v0.32.4` (`36969c094`) | No version move (swift-jinja 3.2.1 renders Qwen4's template; mlx-swift#532 only matters for M5 SDPA at prefill chunks >= 1024, every MLX row uses n_batch <= 256). 14 upstream commits (file-backed embeddings #708, LFM2-VL vision/processor #709, unclosed think before tool call #707, cancelled-prefill cache #875, async tool calls #843, evict #713, Qwen3-VL embeddings #665, Inkling 2 drafter registration #868, RotatingKVCache window mask #884, and others). **Carried open upstream PR #870** (aleroot, head `27e2571`, Qwen4 MoE: QSA sparse decode/prefill kernels, compiled decode, LLM+VLM, MTP drafters, backbone in `MLXLMCommon/Models/Qwen4Exp.swift`); when it merges upstream, take upstream's version whole. Conflicts: `ChatSession.swift` took upstream #843; `LFM2VL.swift` kept 4 fork patches on upstream's rewrite (flat tool specs kept: the template inserts `tool | tojson`), upstream test `imageTextInAToolSpecIsText` adapted to the flat spec; `LLMModelFactory.swift` fork `qwen4_moe` line absorbed by #870. Markers 91 -> 94. Qwen4-35B-A3B-MLX-4bit now loads through the VLM factory (`Qwen4MoE`, predictVLM; user kept it). Long-context bench (Qwen4, step 256, M4 Pro 64 GB): decode 7.5 -> 48.5 tok/s at 125K, 19.2 -> 52.1 at 32K, 46.9 -> 56.1 at 1K; prefill 257 -> 533 at 125K. Gate: `swift test` Qwen4/Tool/Chat/LFM2VL 60 XCTest + 153 Swift Testing pass, both app schemes build, regression generate 27/0/0 iOS + 33/0/0 Mac, tool-call 17/0/2 iOS + 20/0/2 Mac, reasoning 19/0/0 iOS + 22/0/0 Mac, all identical to the 2026-12-04 baselines; Qwen4 generate (text + image), tool-call and reasoning PASS on the Mac test host. |
 
 ---
 
