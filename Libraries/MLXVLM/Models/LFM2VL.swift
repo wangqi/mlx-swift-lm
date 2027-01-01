@@ -323,14 +323,14 @@ private class Lfm2VlMultiModalProjector: Module, UnaryLayer {
 /// Space-to-depth over a `[N, W, H, C]` feature map, as `Lfm2VlMultiModalProjector.pixel_unshuffle`
 /// does. Odd sizes are zero padded, which transformers does not do; the processor makes them only
 /// when `tile_size` / `encoder_patch_size` is odd.
-final class PixelUnshuffleBlock: Module, UnaryLayer {
+package final class PixelUnshuffleBlock: Module, UnaryLayer {
     let factor: Int
 
-    init(factor: Int) {
+    package init(factor: Int) {
         self.factor = factor
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    package func callAsFunction(_ x: MLXArray) -> MLXArray {
         var x = x
         var (n, w, h, c) = (x.dim(0), x.dim(1), x.dim(2), x.dim(3))
 
@@ -390,11 +390,17 @@ public struct LFM2VLProcessor: UserInputProcessor {
         self.imageTokenId = tokenizer.convertTokenToId(config.imageToken)
     }
 
+    /// The resolved image settings, for callers that build their own prompts.
+    package var imageSettings: LFM2VLImageSettings { config.settings }
+
     public func prepare(input: UserInput) async throws -> LMInput {
-        // transformers' `Lfm2VlProcessor` has no video input. Without this check the video would
-        // be dropped, and the LFM2.5-VL template would print its part as JSON.
+        // transformers' `Lfm2VlProcessor` has no video or audio input. Without these checks they
+        // would be dropped, and the LFM2.5-VL template would print a video part as JSON.
         guard input.videos.isEmpty else {
             throw VLMError.processing("LFM2-VL does not accept video")
+        }
+        guard input.audios.isEmpty else {
+            throw VLMError.processing("LFM2-VL does not accept audio")
         }
 
         let messages = Qwen2VLMessageGenerator().generate(
@@ -508,16 +514,21 @@ public struct LFM2VLProcessor: UserInputProcessor {
         let processing = try LFM2VLImageProcessing(
             settings: settings, tokenizer: tokenizer, imageToken: config.imageToken)
         let resize = input.processing.resize
-        let (patches, tokenRuns) = try processing.process(input.images) {
-            let image = try OrientedImage($0)
+        // Fetched before decoding, so that cancelling the task stops a download.
+        var fetched: [Data?] = []
+        for image in input.images {
+            fetched.append(try await OrientedImage.remoteData(image))
+        }
+        let (patches, tokenRuns) = try processing.process(Array(zip(input.images, fetched))) {
+            let (source, data) = $0
+            let image = try data.map { try OrientedImage(encoded: $0) } ?? OrientedImage(source)
             guard let resize else { return image }
             return try Self.fitted(image, in: resize, filter: settings.resample)
         }
         let ids = try processing.expand(promptTokens, tokenRuns: tokenRuns)
 
-        let promptArray = MLXArray(ids).expandedDimensions(axis: 0)
         return LMInput(
-            text: .init(tokens: promptArray, mask: ones(like: promptArray).asType(.int8)),
+            text: .init(tokens: MLXArray(ids).expandedDimensions(axis: 0)),
             image: LMInput.ProcessedImage(
                 pixels: patches.pixels,
                 frames: patches.spatialShapes.map { THW(1, $0.0, $0.1) })
@@ -823,12 +834,12 @@ extension LFM2VL: ModelComponentsProviding {
     public var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
 }
 
-// MARK: - Image features
+// MARK: - Accessors for callers that build their own prompts
 
 extension LFM2VL {
     /// Vision features per view, already projected: `[Nimage, hidden]`. Port of `encode_images`.
     /// `pixels` may be padded past each view's `h * w` patches; the padding is not read.
-    func imageFeatures(pixels: MLXArray, spatialShapes: [(Int, Int)]) throws -> MLXArray {
+    package func imageFeatures(pixels: MLXArray, spatialShapes: [(Int, Int)]) throws -> MLXArray {
         let (tower, projector) = try vision()
         let states = tower.viewStates(pixels, spatialShapes: spatialShapes)
         let features = zip(states, spatialShapes).map { (state, shape) -> MLXArray in
@@ -846,7 +857,7 @@ extension LFM2VL {
     /// Token embeddings with image features scattered at `image_token_id`: `[B, L, hidden]`.
     /// Features fill the image tokens in row-major order, as `masked_scatter` does.
     /// Throws when the number of image tokens and feature rows differ.
-    func inputEmbeddings(tokens: MLXArray, imageFeatures: MLXArray?) throws -> MLXArray {
+    package func inputEmbeddings(tokens: MLXArray, imageFeatures: MLXArray?) throws -> MLXArray {
         let ids = tokens.ndim == 1 ? tokens.expandedDimensions(axis: 0) : tokens
         let embeddings = languageModel.model.embedTokens(ids)
         guard let imageFeatures else { return embeddings }
@@ -864,11 +875,23 @@ extension LFM2VL {
         rows[MLXArray(positions.map { Int32($0) })] = imageFeatures.asType(rows.dtype)
         return rows.reshaped(embeddings.shape)
     }
+
+    /// Final-norm hidden states without the vocabulary projection. tokens `[B, L]`.
+    package func hiddenStates(tokens: MLXArray, embeddings: MLXArray?, cache: [KVCache]?)
+        -> MLXArray
+    {
+        languageModel.model(tokens, cache: cache, inputEmbeddings: embeddings)
+    }
+
+    /// Vocabulary logits for selected hidden rows (tied embeddings or `lm_head`).
+    package func vocabularyLogits(_ hidden: MLXArray) -> MLXArray {
+        languageModel.vocabularyLogits(hidden)
+    }
 }
 
 extension Siglip2NaFlex.Configuration {
     /// The LFM2-VL tower, truncated after `visionFeatureLayer` unless it is -1.
-    init(_ vision: LFM2VLConfiguration.VisionConfiguration, visionFeatureLayer: Int) {
+    package init(_ vision: LFM2VLConfiguration.VisionConfiguration, visionFeatureLayer: Int) {
         var layers = vision.numHiddenLayers
         if visionFeatureLayer != -1 {
             let index =
@@ -1159,4 +1182,18 @@ public struct LFM2VLProcessorConfiguration: Codable, Sendable {
 
 extension LFM2VL {
     public var toolCallFormat: ToolCallFormat? { .lfm2 }
+}
+
+extension LFM2VL: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. Each image is one row of
+    /// the vision batch, encoded without attention across rows, so dropping cached
+    /// images leaves the rest unchanged. Positions come from the cache offset, so the
+    /// suffix continues where the cache ends.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        ImagePromptSplit.rows(
+            input, droppingFirst: prefixTokenCount, imageTokenId: config.imageTokenIndex)
+    }
 }

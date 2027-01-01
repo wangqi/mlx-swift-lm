@@ -9,9 +9,9 @@ import MLXLMCommon
 // MARK: - Settings
 
 /// LFM2-VL image processor settings, with the defaults of transformers' `Lfm2VlImageProcessor`.
-struct LFM2VLImageSettings: Equatable, Sendable {
-    var tileSize = 512
-    var encoderPatchSize = 16
+package struct LFM2VLImageSettings: Equatable, Sendable {
+    package var tileSize = 512
+    package var encoderPatchSize = 16
     var downsampleFactor = 2
     var minImageTokens = 64
     var maxImageTokens = 256
@@ -20,22 +20,22 @@ struct LFM2VLImageSettings: Equatable, Sendable {
     var minTiles = 2
     var maxTiles = 10
     var useThumbnail = true
-    var resample = ResampleFilter.bilinear
-    var imageMean: [Double] = [0.5, 0.5, 0.5]
-    var imageStd: [Double] = [0.5, 0.5, 0.5]
+    package var resample = ResampleFilter.bilinear
+    package var imageMean: [Double] = [0.5, 0.5, 0.5]
+    package var imageStd: [Double] = [0.5, 0.5, 0.5]
     var rescaleFactor = 1.0 / 255.0
-    var doRescale = true
+    package var doRescale = true
     var doNormalize = true
     var doPad = true
 
-    init() {}
+    package init() {}
 
     /// The tile range `_preprocess` uses: 1 to 1 when splitting is off.
     var tileRange: (min: Int, max: Int) { doImageSplitting ? (minTiles, maxTiles) : (1, 1) }
 
     /// Rows per vision-tower view. transformers derives it and ignores a configured
     /// `max_num_patches`.
-    var maxNumPatches: Int {
+    package var maxNumPatches: Int {
         let side = tileSize / encoderPatchSize
         let tilePatches = doImageSplitting ? side * side : 0
         return max(maxImageTokens * downsampleFactor * downsampleFactor, tilePatches)
@@ -44,7 +44,7 @@ struct LFM2VLImageSettings: Equatable, Sendable {
     /// Normalised value of every byte per channel in float32, as transformers'
     /// `rescale_and_normalize` computes it: `table[channel * 256 + byte]`. Not
     /// `MediaProcessing.normalize`, a Core Image filter that is not bit-exact.
-    func normalizationTable() -> [Float] {
+    package func normalizationTable() -> [Float] {
         var table = [Float](repeating: 0, count: 3 * 256)
         for c in 0 ..< 3 {
             var mean = Float(imageMean.count == 1 ? imageMean[0] : imageMean[c])
@@ -171,7 +171,7 @@ extension LFM2VLImageSettings: Codable {
 
     /// Decodes the image processor settings, flat or nested under `image_processor`. Malformed
     /// values keep their defaults, except `resample`, which must be bilinear (2) or bicubic (3).
-    init(from decoder: any Decoder) throws {
+    package init(from decoder: any Decoder) throws {
         var container = try decoder.container(keyedBy: CodingKeys.self)
         if container.contains(.imageProcessor) {
             container = try container.nestedContainer(
@@ -195,10 +195,8 @@ extension LFM2VLImageSettings: Codable {
                 value(.resample, Int.self)
                 ?? value(.resample, Double.self).flatMap(Int.init(exactly:))
             guard let filter = id.flatMap(ResampleFilter.init(rawValue:)) else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .resample, in: container,
-                    debugDescription:
-                        "LFM2-VL resizes images with resample 2 (bilinear) or 3 (bicubic) only")
+                throw ModelFactoryError.invalidConfiguration(
+                    "LFM2-VL resizes images with resample 2 (bilinear) or 3 (bicubic) only")
             }
             resample = filter
         }
@@ -215,7 +213,7 @@ extension LFM2VLImageSettings: Codable {
     }
 
     /// Writes the settings flat, in the form `init(from:)` reads back.
-    func encode(to encoder: any Encoder) throws {
+    package func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(imageMean, forKey: .imageMean)
         try container.encode(imageStd, forKey: .imageStd)
@@ -271,7 +269,7 @@ extension LFM2VLImageSettings: Codable {
 // MARK: - Layout
 
 /// LFM2-VL smart resize, tile grid and thumbnail, as `resize_and_split` plans them.
-struct LFM2VLImageLayout: Equatable, Sendable {
+package struct LFM2VLImageLayout: Equatable, Sendable {
     var tiled: Bool
     /// (1, 1) when not tiled.
     var gridColumns: Int
@@ -283,7 +281,9 @@ struct LFM2VLImageLayout: Equatable, Sendable {
     /// `use_thumbnail` and more than one tile.
     var includesThumbnail: Bool
 
-    static func plan(width: Int, height: Int, settings: LFM2VLImageSettings) throws -> Self {
+    package static func plan(width: Int, height: Int, settings: LFM2VLImageSettings) throws
+        -> Self
+    {
         guard width >= 1, height >= 1 else {
             throw VLMError.imageProcessingFailure("empty image (\(width)x\(height))")
         }
@@ -310,7 +310,7 @@ struct LFM2VLImageLayout: Equatable, Sendable {
     }
 
     /// The vision-tower views in transformers' order: tiles row-major, then the thumbnail.
-    func crops<Image>(
+    package func crops<Image>(
         of image: Image, tileSize: Int, resize: (Image, _ width: Int, _ height: Int) -> RGB8Image
     ) -> [RGB8Image] {
         var crops: [RGB8Image] = []
@@ -337,9 +337,9 @@ struct LFM2VLImageLayout: Equatable, Sendable {
 /// transformers' `Lfm2VlImageProcessor` and the image-token expansion of `Lfm2VlProcessor`, for
 /// already-decoded images: per image, the crops in order (tiles row-major, then thumbnail),
 /// their patches, and the token run that replaces one `<image>`.
-struct LFM2VLImageProcessing: Sendable {
+package struct LFM2VLImageProcessing: Sendable {
     let settings: LFM2VLImageSettings
-    let imageTokenId: Int
+    package let imageTokenId: Int
     private let imageStartId: Int
     private let imageEndId: Int
     /// nil when the tokenizer lacks it. Only settings that tile with a thumbnail need it.
@@ -349,7 +349,7 @@ struct LFM2VLImageProcessing: Sendable {
     private let tileMarkerIds: [[Int?]]
 
     /// Resolves the `imageToken` placeholder and the image markers by name.
-    init(
+    package init(
         settings: LFM2VLImageSettings, tokenizer: any Tokenizer,
         imageToken: String = LFM2VLProcessorConfiguration.defaultImageToken
     ) throws {
@@ -417,12 +417,14 @@ struct LFM2VLImageProcessing: Sendable {
     }
 
     /// `process` for images that are already upright.
-    func process(_ images: [RGB8Image]) throws -> (patches: Siglip2Patches, tokenRuns: [[Int]]) {
+    package func process(_ images: [RGB8Image]) throws -> (
+        patches: Siglip2Patches, tokenRuns: [[Int]]
+    ) {
         try process(images) { OrientedImage($0) }
     }
 
     /// Replace each `<image>` id in `ids`, in order, with its token run.
-    func expand(_ ids: [Int], tokenRuns: [[Int]]) throws -> [Int] {
+    package func expand(_ ids: [Int], tokenRuns: [[Int]]) throws -> [Int] {
         let count = ids.reduce(0) { $0 + ($1 == imageTokenId ? 1 : 0) }
         guard count == tokenRuns.count else {
             throw VLMError.processing(

@@ -15,9 +15,9 @@ import MLXLMCommon
 /// Decoding gives the stored samples, as transformers' `load_image` does, except that RGB in a
 /// colour space other than sRGB is converted to sRGB (see `SRGBConversion`). Per-pixel loops use
 /// raw pointers and `while`, which are faster in Debug builds.
-struct RGB8Image: Equatable, Sendable {
-    var width: Int
-    var height: Int
+package struct RGB8Image: Equatable, Sendable {
+    package var width: Int
+    package var height: Int
     /// `width * height * 3` bytes.
     var bytes: [UInt8]
 
@@ -180,7 +180,10 @@ extension RGB8Image {
                 // infinity and huge values.
                 bytes = clip(round(floats * scale), min: 0, max: 255).asType(.uint8)
             default:
-                bytes = clip(array, min: 0, max: 255).asType(.uint8)
+                // Array bounds promote the type. A scalar bound takes the array's, and an int8
+                // array traps on 255.
+                bytes = clip(array, min: MLXArray(Int32(0)), max: MLXArray(Int32(255)))
+                    .asType(.uint8)
             }
             // `asArray` copies a strided array element by element.
             return contiguous(bytes).asArray(UInt8.self)
@@ -425,30 +428,30 @@ extension RGB8Image {
 /// Decoded pixels as stored, and the EXIF orientation (1...8) that turns them upright as
 /// `ImageOps.exif_transpose` does. `resized` reads the stored pixels through the orientation,
 /// so a large photo is not rotated at full size first.
-struct OrientedImage: Sendable {
-    var stored: RGB8Image
-    var orientation: Int
+package struct OrientedImage: Sendable {
+    package var stored: RGB8Image
+    package var orientation: Int
 
     /// Orientations outside 1...8 read as 1, as `exif_transpose` ignores them.
-    init(_ stored: RGB8Image, orientation: Int = 1) {
+    package init(_ stored: RGB8Image, orientation: Int = 1) {
         self.stored = stored
         self.orientation = (1 ... 8).contains(orientation) ? orientation : 1
     }
 
     /// The upright size.
-    var width: Int { orientation >= 5 ? stored.height : stored.width }
-    var height: Int { orientation >= 5 ? stored.width : stored.height }
+    package var width: Int { orientation >= 5 ? stored.height : stored.width }
+    package var height: Int { orientation >= 5 ? stored.width : stored.height }
 
-    var upright: RGB8Image { stored.oriented(orientation) }
+    package var upright: RGB8Image { stored.oriented(orientation) }
 
     /// The upright image resized as `RGB8Image.resized(width:height:filter:)` does.
-    func resized(width: Int, height: Int, filter: ResampleFilter) -> RGB8Image {
+    package func resized(width: Int, height: Int, filter: ResampleFilter) -> RGB8Image {
         stored.resized(width: width, height: height, filter: filter, orientation: orientation)
     }
 
     /// `.url` reads the file and keeps its EXIF orientation, as `load_image` applies it.
     /// `.ciImage` is read in its colour space, and `.array` is used as given.
-    init(_ image: UserInput.Image) throws {
+    package init(_ image: UserInput.Image) throws {
         switch image.source {
         case .url(let url):
             self = try OrientedImage(contentsOf: url)
@@ -463,11 +466,16 @@ struct OrientedImage: Sendable {
     init(contentsOf url: URL) throws {
         let data: Data
         if url.scheme?.lowercased() == "data" {
-            // `load_image` decodes everything after the first comma as base64.
+            // `load_image` decodes everything after the first comma as base64. The URL may
+            // percent-encode it: `URL(string:)` encodes line breaks, for one.
             let text = url.absoluteString
-            guard let comma = text.firstIndex(of: ","),
+            guard let comma = text.firstIndex(of: ",") else {
+                throw VLMError.imageProcessingFailure("invalid data URL")
+            }
+            let encoded = text[text.index(after: comma)...]
+            guard
                 let decoded = Data(
-                    base64Encoded: String(text[text.index(after: comma)...]),
+                    base64Encoded: encoded.removingPercentEncoding ?? String(encoded),
                     options: .ignoreUnknownCharacters)
             else {
                 throw VLMError.imageProcessingFailure("invalid data URL")
@@ -482,6 +490,21 @@ struct OrientedImage: Sendable {
             }
         }
         self = try OrientedImage(encoded: data)
+    }
+
+    /// The bytes of an http(s) image, fetched with `URLSession` so that cancelling the task stops
+    /// the download. Nil for other images, which `init(_:)` reads.
+    static func remoteData(_ image: UserInput.Image) async throws -> Data? {
+        guard case .url(let url) = image.source,
+            let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https"
+        else { return nil }
+        do {
+            return try await URLSession.shared.data(from: url).0
+        } catch {
+            try Task.checkCancellation()
+            throw VLMError.imageProcessingFailure(
+                "\(url.absoluteString): \(error.localizedDescription)")
+        }
     }
 
     /// Decodes the first frame of encoded image bytes and reads its EXIF orientation. RGB JPEG

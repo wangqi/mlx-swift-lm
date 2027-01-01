@@ -184,9 +184,12 @@ private enum Language {
 
         public func callAsFunction(
             _ inputs: MLXArray, cache: [KVCache]? = nil, inputEmbedding: MLXArray? = nil,
-            mask: MLXArray? = nil
+            mask: MLXArray? = nil, nextTokenOnly: Bool = false
         ) -> LMOutput {
             var out = model(inputs, cache: cache, inputEmbedding: inputEmbedding, mask: mask)
+            if nextTokenOnly {
+                out = quantizedVocabularyProjectionInput(out, projection: model.embedTokens)
+            }
             out = model.embedTokens.asLinear(out)
             return LMOutput(logits: out)
         }
@@ -620,7 +623,8 @@ public class PaliGemma: Module, VLMModel, KVCacheDimensionProvider {
         // crash source the chunked helper targets.
         // wangqi modified 2026-05-15
         let result = languageModel(
-            inputIds, cache: cache, inputEmbedding: inputEmbedding, mask: finalAttentionMask4d)
+            inputIds, cache: cache, inputEmbedding: inputEmbedding, mask: finalAttentionMask4d,
+            nextTokenOnly: true)
 
         let total = inputEmbedding.dim(1)
         prefill.progress?(total, total)

@@ -44,10 +44,8 @@ struct LFM3VLConfiguration: Decodable, Sendable {
             imageToken >= 0, imageToken < text.vocabularySize,
             videoToken >= 0, videoToken < text.vocabularySize, imageToken != videoToken
         else {
-            throw DecodingError.dataCorrupted(
-                .init(
-                    codingPath: decoder.codingPath,
-                    debugDescription: "Invalid LFM3-VL projector or media token configuration"))
+            throw ModelFactoryError.invalidConfiguration(
+                "Invalid LFM3-VL projector or media token configuration")
         }
     }
 }
@@ -247,4 +245,19 @@ extension LFM3VL: ModelComponentsProviding {
     }
 
     var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
+}
+
+extension LFM3VL: PreparedInputSplitting {
+
+    /// Keep the images whose placeholders fall in the suffix. The vision tower encodes
+    /// each frame on its own, so dropping cached images leaves the rest unchanged.
+    /// Positions come from the cache offset, so the suffix continues where the cache ends.
+    func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int) -> LMInput? {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageToken,
+            videoTokenId: config.videoToken,
+            mergeSize: config.vision.mergeSize)
+    }
 }

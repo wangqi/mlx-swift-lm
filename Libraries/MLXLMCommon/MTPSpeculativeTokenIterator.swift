@@ -33,6 +33,21 @@ func batchedGreedyMTPVerification(
     )
 }
 
+// Row i matters only if all earlier drafts matched. In that case the draft prefix
+// gives the processor exactly the history it would have seen decoding one row at a time.
+private func processDrafts(
+    _ logits: MLXArray, drafts: MLXArray, processor: any LogitProcessor
+) -> MLXArray {
+    var trial = processor.copy()
+    var rows = [MLXArray]()
+    for i in 0 ..< drafts.size {
+        rows.append(trial.process(logits: logits[i ..< (i + 1)]))
+        trial.didSample(token: drafts[i ..< (i + 1)])
+    }
+    rows.append(trial.process(logits: logits[drafts.size...]))
+    return concatenated(rows)
+}
+
 /// Generator of tokens using MTP (Multi-Token Prediction) speculative
 /// decoding.
 ///
@@ -95,6 +110,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     let logProbabilityTopK: Int?
     let logProbabilitySource: LogProbabilitySource
 
+    /// Whether reported log probabilities read the logits before the processor.
+    private var reportsModelLogits: Bool {
+        logProbabilityTopK != nil && logProbabilitySource == .model
+    }
+
     /// Log probabilities for the token returned by the most recent ``next()`` call.
     public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
 
@@ -116,8 +136,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     public let maxTokens: Int?
     /// Total tokens proposed per round (`blockSize - 1` drafted, plus the
     /// bonus token from the previous verify). Mirrors mlx-vlm's
-    /// `draft_block_size` parameter.
+    /// `draft_block_size` parameter. With adaptive sizing, the largest block.
     public let blockSize: Int
+
+    /// Chooses the block of each round up to `blockSize` when sizing is adaptive.
+    private var blockSizer: MTPBlockSizer?
 
     private var pendingTokens = [Int]()
     /// The verifier's log probabilities for `pendingTokens`, when requested.
@@ -193,6 +216,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         mainCache: [KVCache]? = nil,
         parameters: GenerateParameters,
         blockSize: Int,
+        blockSizing: MTPBlockSizing = .fixed,
         components: GenerationComponents = .init()
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
@@ -206,6 +230,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 mainCache ?? (try mainModel.newCache(parameters: parameters)), plan: kvCachePlan),
             parameters: parameters,
             blockSize: blockSize,
+            blockSizing: blockSizing,
             components: components)
     }
 
@@ -218,6 +243,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         mtpContinuation: MTPDrafterContinuation? = nil,
         parameters: GenerateParameters,
         blockSize: Int,
+        blockSizing: MTPBlockSizing = .fixed,
         components: GenerationComponents = .init()
     ) throws {
         try drafter.validateCompatibility(with: mainModel)
@@ -225,6 +251,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         guard !mainModel.capabilities.contains(.blockDiffusion) else {
             throw GenerateError.unsupportedSpeculativeDecoding(
                 String(describing: type(of: mainModel)))
+        }
+        if (mainModel as? any PipelineParallelModel)?.pipelineStage != nil {
+            throw PipelineError.unsupportedOperation(
+                "Speculative decoding is not supported on a pipeline-parallel model.")
         }
 
         guard blockSize >= 2 else {
@@ -284,6 +314,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let effectiveBlockSize = Swift.min(
             drafterBlockSize, Self.maximumBlockSize(for: mainCache))
         self.blockSize = effectiveBlockSize
+        if blockSizing == .adaptive {
+            self.blockSizer = MTPBlockSizer(maximumBlockSize: effectiveBlockSize)
+        }
 
         // Probe by opening a round at the width rounds will actually use and discarding it,
         // rather than duplicating the leaf classification as a predicate that could drift from
@@ -387,7 +420,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             let result = mainModel(y[text: .newAxis], cache: mainCache, state: prefillState)
             mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
             let modelLogits = result.logits[0..., -1, 0...]
-            let logits = processor?.process(logits: modelLogits) ?? modelLogits
+            let logits =
+                processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+                ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -421,7 +456,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // or may not carry drafter state depending on whether the model
             // override threads it.
             let modelLogits = prefillResult.logits[0..., -1, 0...]
-            let logits = processor?.process(logits: modelLogits) ?? modelLogits
+            let logits =
+                processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+                ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -460,7 +497,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 // coherent at this position (the cache offset moves by 1, so
                 // we must re-pick the bonus from the new step's logits).
                 let newModelLogits = primed.logits[0..., -1, 0...]
-                let newLogits = processor?.process(logits: newModelLogits) ?? newModelLogits
+                let newLogits =
+                    processor?.process(logits: newModelLogits, keepingInput: reportsModelLogits)
+                    ?? newModelLogits
                 let newToken = sampler.sample(logits: newLogits)
                 processor?.didSample(token: newToken)
                 y = .init(tokens: newToken)
@@ -564,6 +603,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // its pending output is drained so early finalization can rewind it.
         discardSpeculativePromptCacheCheckpoints(mainCache)
 
+        let roundStart = ContinuousClock.now
+        let drafts = (blockSizer?.blockSize ?? blockSize) - 1
+
         // A speculative round can emit up to `numDraft + 1` tokens: the
         // accepted draft prefix plus the verifier's correction/bonus token.
         // Keep the whole pending buffer within the remaining output budget.
@@ -571,20 +613,21 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if let maxTokens {
             let remaining = maxTokens - tokenCount
             guard remaining > 0 else { return }
-
-            let draftBudget = Swift.min(remaining - 1, blockSize - 1)
-            guard draftBudget > 0 else {
-                if let step = passthroughStep(maintainingDrafterState: true) {
-                    pendingTokens.append(step.token)
-                    if let logProbabilities = step.logProbabilities {
-                        pendingLogProbabilities.append(logProbabilities)
-                    }
-                }
-                return
-            }
-            numDraft = draftBudget
+            numDraft = Swift.min(remaining - 1, drafts)
         } else {
-            numDraft = blockSize - 1
+            numDraft = drafts
+        }
+        guard numDraft > 0 else {
+            if let step = passthroughStep(maintainingDrafterState: true) {
+                pendingTokens.append(step.token)
+                if let logProbabilities = step.logProbabilities {
+                    pendingLogProbabilities.append(logProbabilities)
+                }
+            }
+            // The step's hidden state has one position, which the next round drafts from.
+            lastRoundAccepted = nil
+            blockSizer?.record(drafted: 0, accepted: 0, duration: roundStart.duration(to: .now))
+            return
         }
 
         guard let state = mainState,
@@ -714,14 +757,29 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         var accepted = 0
         let emittedFinalToken: MLXArray
-        // Other processors can depend on didSample updates between rows.
-        if sampler is ArgMaxSampler, processor == nil || processor is SuppressTokensProcessor {
+        if sampler is ArgMaxSampler, processor?.supportsDraftReplay ?? true {
             let modelLogits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
-            let logits = processor?.process(logits: modelLogits) ?? modelLogits
+            // Match the token dtype that ArgMaxSampler passes to didSample.
+            let drafts = flatDraftTokens.asType(.uint32)
+            let replay = processor != nil && !(processor is SuppressTokensProcessor)
+            let logits: MLXArray
+            if replay, let processor {
+                logits = processDrafts(modelLogits, drafts: drafts, processor: processor)
+            } else {
+                logits =
+                    processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+                    ?? modelLogits
+            }
             let result = batchedGreedyMTPVerification(
-                logits: logits, draftTokens: flatDraftTokens)
+                logits: logits, draftTokens: drafts)
             pendingTokens.append(contentsOf: result.tokens)
             accepted = result.accepted
+            if replay {
+                for i in 0 ..< accepted {
+                    processor?.didSample(token: drafts[i ..< (i + 1)])
+                }
+                processor?.didSample(token: result.finalToken)
+            }
             recordLogProbabilities(
                 of: [MLXArray(result.tokens)], model: [modelLogits[0 ..< (accepted + 1)]],
                 processed: [logits[0 ..< (accepted + 1)]])
@@ -847,6 +905,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // at which point the target's emit-hook cannot provide full_attention
         // shared K/V and the next round transitions to passthrough.
         kvCachePlan.apply(to: mainCacheStorage)
+        blockSizer?.record(
+            drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
 
         y = .init(tokens: emittedFinalToken)
     }
@@ -871,7 +931,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         // A stateless processor lets every row be decided with one readback.
         if processor == nil || processor is SuppressTokensProcessor {
-            let logits = processor?.process(logits: rows) ?? rows
+            let logits =
+                processor?.process(logits: rows, keepingInput: reportsModelLogits) ?? rows
             let target = distribution.logProbabilities(logits: logits)
             let decisions = speculativeSamplingDecisions(
                 target: target[..<numDraft], proposal: proposal, drafts: drafts,
@@ -966,18 +1027,30 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if maintainingDrafterState {
             stepState = stepState ?? LMOutput.State()
             stepState?[mtpEmitFlagKey] = true
+            stepState?[mtpTargetLayerIdsKey] = drafter.targetLayerIds
+            stepState?[mtpCacheCheckpointIndexKey] = nil
         }
         let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
+        telemetry.recordPlainStep()
+        // A drafting round may follow, so its snapshot must fit the cache as after any commit.
+        if !reconcileSharedKVState(
+            &mainState, discarding: 0,
+            lengths: mainCacheStorage.emittedLength(forLeaf:))
+        {
+            switchToPassthrough(reason: Self.missingSharedKVSourcesReason)
+            mainState = nil
+        }
         let modelLogits = result.logits[0..., -1, 0...]
-        let logits = processor?.process(logits: modelLogits) ?? modelLogits
+        let logits =
+            processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
+            ?? modelLogits
         let token = sampler.sample(logits: logits)
         processor?.didSample(token: token)
-        eval(token)
-        let tokenInt = token.item(Int.self)
+        var settled = [token]
 
-        if maintainingDrafterState,
+        if !passthrough, maintainingDrafterState,
             let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState,
             let targetHidden = result.state?[mtpLastHiddenStatesKey],
@@ -995,7 +1068,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 sampler: drafterSampler)
             drafterState = currentDrafterState
             targetBoundaryHidden = targetHidden[0..., (-1)..., 0...]
-        } else if maintainingDrafterState,
+            // Evaluate the commit with the token: plain steps in a row would otherwise grow one
+            // lazy graph, which pins its inputs and is paid for by the next drafting round.
+            settled += currentDrafterState.arrays
+        } else if !passthrough, maintainingDrafterState,
             drafter is any StatefulMTPDrafterModel
         {
             switchToPassthrough(
@@ -1003,6 +1079,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                     "MTP drafter could not follow the final target-only token; continuation discarded"
             )
         }
+        eval(settled)
+        let tokenInt = token.item(Int.self)
 
         y = .init(tokens: token)
         kvCachePlan.apply(to: mainCacheStorage)
@@ -1156,11 +1234,7 @@ extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
 
         // The continuation crosses back from the generation task only after
         // all of its lazy MLX values have been settled.
-        var arrays = [targetBoundaryHidden]
-        arrays.append(contentsOf: currentDrafterState.cache.flatMap(\.state))
-        if let seedToken = currentDrafterState.seedToken { arrays.append(seedToken) }
-        if let seedHidden = currentDrafterState.seedHidden { arrays.append(seedHidden) }
-        eval(arrays)
+        eval([targetBoundaryHidden] + currentDrafterState.arrays)
 
         drafterState = currentDrafterState
         finalizedContinuation = MTPDrafterContinuation(
@@ -1203,6 +1277,13 @@ extension MTPSpeculativeTokenIterator {
     /// accumulated didSample log).
     @_spi(Testing) public var _processorForTesting: LogitProcessor? {
         processor
+    }
+}
+
+extension MTPDrafterState {
+    /// The arrays that hold the drafter's state, for evaluation.
+    fileprivate var arrays: [MLXArray] {
+        cache.flatMap(\.state) + [seedToken, seedHidden].compactMap { $0 }
     }
 }
 

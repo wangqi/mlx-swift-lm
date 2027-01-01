@@ -167,15 +167,19 @@ package struct Qwen4ExpTextConfiguration: Codable, Sendable {
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
         mtpNumHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .mtpNumHiddenLayers) ?? 0
 
-        layerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes) ?? []
-        if layerTypes.isEmpty {
-            let interval = fullAttentionInterval
-            layerTypes = (0 ..< hiddenLayers).map {
-                ($0 + 1) % interval == 0 ? "full_attention" : "linear_attention"
-            }
+        let explicitLayerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes)
+        // Transformers names the QSA layers "indexed_attention".
+        let normalizedLayerTypes = explicitLayerTypes?.map {
+            $0 == "indexed_attention" ? HybridAttentionSchedule.fullAttention : $0
         }
-        // transformers saves the QSA layers as "indexed_attention".
-        layerTypes = layerTypes.map { $0 == "indexed_attention" ? "full_attention" : $0 }
+        guard hiddenLayers > 0 else {
+            throw ModelFactoryError.invalidConfiguration("num_hidden_layers must be positive")
+        }
+        layerTypes = try HybridAttentionSchedule(
+            hiddenLayerCount: hiddenLayers,
+            fullAttentionInterval: fullAttentionInterval,
+            explicitLayerTypes: normalizedLayerTypes?.isEmpty == false ? normalizedLayerTypes : nil
+        ).layerTypes
 
         guard let theta = ropeParameters["rope_theta"]?.asFloat() else {
             throw DecodingError.dataCorruptedError(
@@ -206,6 +210,40 @@ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
         let args = text
         func invalid(_ message: String) -> ModelFactoryError {
             .invalidConfiguration("qwen4_exp: \(message)")
+        }
+        // A zero or negative size reaches a division or an array shape and stops the process.
+        let positive = [
+            ("hidden_size", args.hiddenSize), ("num_attention_heads", args.attentionHeads),
+            ("num_key_value_heads", args.kvHeads), ("head_dim", args.headDim),
+            ("vocab_size", args.vocabularySize), ("num_experts", args.numExperts),
+            ("linear_num_key_heads", args.linearNumKeyHeads),
+            ("linear_num_value_heads", args.linearNumValueHeads),
+            ("linear_conv_kernel_dim", args.linearConvKernelDim), ("hc_count", args.hcCount),
+            ("indexer_head_dim", args.indexerHeadDim),
+            ("ple_conv_kernel_size", args.pleConvKernelSize),
+        ]
+        for (name, value) in positive where value <= 0 {
+            throw invalid("\(name) must be positive, got \(value)")
+        }
+        let nonNegative = [
+            ("moe_intermediate_size", args.moeIntermediateSize),
+            ("shared_expert_intermediate_size", args.sharedExpertIntermediateSize),
+            ("linear_key_head_dim", args.linearKeyHeadDim),
+            ("linear_value_head_dim", args.linearValueHeadDim), ("hc_lowrank", args.hcLowrank),
+            ("indexer_n_heads", args.indexerHeads),
+        ]
+        for (name, value) in nonNegative where value < 0 {
+            throw invalid("\(name) must not be negative, got \(value)")
+        }
+        guard args.attentionHeads % args.kvHeads == 0 else {
+            throw invalid(
+                "num_attention_heads \(args.attentionHeads) is not a multiple of "
+                    + "num_key_value_heads \(args.kvHeads)")
+        }
+        guard args.linearNumValueHeads % args.linearNumKeyHeads == 0 else {
+            throw invalid(
+                "linear_num_value_heads \(args.linearNumValueHeads) is not a multiple of "
+                    + "linear_num_key_heads \(args.linearNumKeyHeads)")
         }
         guard args.layerTypes.count == args.hiddenLayers else {
             throw invalid(
@@ -245,6 +283,19 @@ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
         }
         guard args.mropeSection.count == 3 else {
             throw invalid("rope_parameters.mrope_section must have 3 entries")
+        }
+        // These size the rotary arrays.
+        guard args.headDim > 0, args.partialRotaryFactor > 0, args.partialRotaryFactor <= 1 else {
+            throw invalid("head_dim must be positive and partial_rotary_factor in (0, 1]")
+        }
+        let scaledHeadDim = (Float(args.headDim) * args.partialRotaryFactor).rounded(.towardZero)
+        guard let rotaryDim = Int(exactly: scaledHeadDim), rotaryDim > 0,
+            rotaryDim.isMultiple(of: 2)
+        else {
+            throw invalid("head_dim times partial_rotary_factor must be a positive even number")
+        }
+        guard args.mropeSection.allSatisfy({ (0 ... args.headDim).contains($0) }) else {
+            throw invalid("rope_parameters.mrope_section entries must be between 0 and head_dim")
         }
     }
 }
@@ -434,6 +485,24 @@ private final class Qwen4ExpFusedProjection {
     }
 }
 
+/// The fusion state some compiled traces were built with. Concurrent evaluations share it, so
+/// it is read and written under a lock.
+final class Qwen4ExpTracedFusion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: [Bool]?
+
+    /// Drop `traces` when `state` differs from the one they were built with.
+    func validate(_ traces: [any CompiledTraceInvalidating], for state: [Bool]) {
+        lock.withLock {
+            guard self.state != state else { return }
+            for trace in traces {
+                trace.invalidate()
+            }
+            self.state = state
+        }
+    }
+}
+
 // MARK: - QSA sparse attention
 
 /// The raw indexer keys of one attention layer, and the pooled keys of their complete blocks.
@@ -442,7 +511,7 @@ private final class Qwen4ExpFusedProjection {
 /// and the Python model never quantizes these layers' caches. The pooled blocks are not
 /// saved: they are rebuilt from the raw keys. After an image, the cache also keeps the
 /// (t, h, w) position of every token, which the blocks rotate to and text continues from.
-private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
+private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCache {
     override class var serializedClassName: String? { "MLXLLM.Qwen4ExpIndexerKeyCache" }
 
     private static let registration: Void = {
@@ -480,9 +549,28 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     private var pooledRatio = 1
     private let step = 256
 
-    override init() {
+    /// Raw keys per pooled block, for the memory estimate only. A restored cache does not know
+    /// it and counts a pooled row per token.
+    private let compressRatio: Int
+
+    init(compressRatio: Int = 1) {
         Self.register()
+        self.compressRatio = compressRatio
         super.init()
+    }
+
+    /// A raw key row and any position row for each token, and a pooled row for each block.
+    /// Each buffer grows in steps of `step` rows on its own, so each can hold up to `step - 1`
+    /// rows more.
+    var estimatedGrowth: (bytesPerToken: Int, fixedBytes: Int) {
+        guard let keys, keys.dim(1) > 0 else { return (0, 0) }
+        let row = keys.nbytes / keys.dim(1)
+        let positionRow = positions.map { $0.nbytes / $0.dim(1) } ?? 0
+        let ratio = Swift.max(compressRatio, 1)
+        return (
+            row + positionRow + (row + ratio - 1) / ratio,
+            (step - 1) * (2 * row + positionRow)
+        )
     }
 
     /// Whether the cache keeps token positions: an image has been seen.
@@ -596,7 +684,7 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, AuxiliaryKVCache {
     }
 
     override func copy() -> any KVCache {
-        let new = Qwen4ExpIndexerKeyCache()
+        let new = Qwen4ExpIndexerKeyCache(compressRatio: compressRatio)
         let s = state
         if !s.isEmpty {
             new.state = s.map { $0[.ellipsis] }
@@ -1208,15 +1296,11 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         guard x.size == x.dim(-1) else { return forward(x) }
         // Decoding runs as one compiled trace, which merges the elementwise steps.
-        let fused = fusionState
-        if tracedWithFusion != fused {
-            compiledForward.invalidate()
-            tracedWithFusion = fused
-        }
+        tracedFusion.validate([compiledForward], for: fusionState)
         return compiledForward(self, x)
     }
 
-    private var tracedWithFusion: [Bool]?
+    private let tracedFusion = Qwen4ExpTracedFusion()
     private let compiledForward = CompiledTrace<Qwen4ExpSparseMoeBlock>(
         state: { [$0] + $0.fusedModules }
     ) { block, arguments in
@@ -1894,20 +1978,15 @@ private final class Qwen4ExpDecoderLayer: Module {
     private var fusedModules: [Module] {
         (linearAttn?.fusedModules ?? []) + (selfAttn?.fusedModules ?? []) + mlp.fusedModules
     }
-    private var tracedFusionState: [Bool]?
+    private let tracedFusion = Qwen4ExpTracedFusion()
 
     /// Drop the traces when a projection fusion changed since they were built.
     private func validateTraces() {
-        let state = fusionState
-        if tracedFusionState != state {
-            for trace in [
+        tracedFusion.validate(
+            [
                 compiledLinearLayer, compiledLinearCheckpointLayer, compiledAttentionInput,
                 compiledAttentionOutput,
-            ] {
-                trace.invalidate()
-            }
-            tracedFusionState = state
-        }
+            ], for: fusionState)
     }
 
     private let compiledLinearLayer = CompiledTrace<Qwen4ExpDecoderLayer>(
@@ -2149,7 +2228,9 @@ package final class Qwen4ExpModelInner: Module {
             if layer.isLinear {
                 return MambaCache(size: layer.ple == nil ? 2 : 4)
             }
-            return CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache())
+            return CacheList(
+                KVCacheSimple(),
+                Qwen4ExpIndexerKeyCache(compressRatio: configuration.indexerCompressRatio))
         }
     }
 }

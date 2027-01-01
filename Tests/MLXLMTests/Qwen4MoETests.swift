@@ -22,6 +22,18 @@ final class Qwen4MoETests: XCTestCase {
         return configuration
     }
 
+    func testDrafterInitValidatesItsConfiguration() throws {
+        var root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(Qwen4ExpReferenceValues.configuration.utf8))
+                as? [String: Any])
+        var text = try XCTUnwrap(root["text_config"] as? [String: Any])
+        text["indexer_compress_ratio"] = 0
+        root["text_config"] = text
+        let data = try JSONSerialization.data(withJSONObject: root)
+        XCTAssertThrowsError(try Qwen4ExpMTPDraftModel(modelType: "qwen4_exp", configuration: data))
+        XCTAssertThrowsError(try Qwen4MoEMTPDraftModel(modelType: "qwen4_moe", configuration: data))
+    }
+
     /// The Python model's checkpoint, weights in sorted name order as in
     /// tools/qwen4-moe-reference.py.
     private func referenceCheckpoint() -> [String: MLXArray] {
@@ -643,8 +655,12 @@ final class Qwen4MoETests: XCTestCase {
         }
     }
 
-    /// The Gated DeltaNet kernel against the mlx operations it replaces, bit for bit: the
-    /// output and both states, for one token and for a verify step with its checkpoint.
+    /// The Gated DeltaNet kernel against the mlx operations it replaces, for one token and for
+    /// a verify step with its checkpoint: the conv states bit for bit, the output and the
+    /// recurrent states within a few rounding steps of the input type. Metal's fast math may
+    /// contract the multiply-adds of the two kernels differently on another GPU family.
+    /// Measured on an M5 Max: with contraction off they move at most 0.2 steps; a decay 0.001
+    /// too high fails the float16 cases, and 0.01 too high fails all of them.
     func testGatedDeltaNetKernelMatchesTheOperations() throws {
         guard Device.defaultDevice().deviceType == .gpu else {
             throw XCTSkip("The Gated DeltaNet kernel needs a Metal GPU")
@@ -652,6 +668,14 @@ final class Qwen4MoETests: XCTestCase {
         let (keyHeads, valueHeads, dim, kernelSize) = (16, 32, 128, 4)
         let channels = 2 * keyHeads * dim + valueHeads * dim
         for dtype in [DType.bfloat16, .float16] {
+            let step = try XCTUnwrap(dtype.finfo).eps
+            func close(_ actual: MLXArray, _ expected: MLXArray, steps: Double) -> Bool {
+                let (actual, expected) = (
+                    actual.asType(.float32).reshaped(-1), expected.asType(.float32).reshaped(-1)
+                )
+                let bound = steps * step * Double(abs(expected).max().item(Float.self))
+                return allClose(actual, expected, rtol: 0, atol: bound).item(Bool.self)
+            }
             for (tokens, split, scale): (Int, Int?, Float) in [
                 (1, nil, 0.3), (1, nil, 3), (2, 1, 1), (5, 3, 2), (8, nil, 1),
             ] {
@@ -705,11 +729,10 @@ final class Qwen4MoETests: XCTestCase {
 
                 let label = "\(dtype) \(tokens) tokens scale \(scale)"
                 XCTAssertGreaterThan(abs(fused.y).max().item(Float.self), 0, label)
-                XCTAssertTrue(
-                    arrayEqual(fused.y.reshaped(-1), expected.reshaped(-1)).item(Bool.self), label)
+                XCTAssertTrue(close(fused.y, expected, steps: 2), label)
                 XCTAssertTrue(
                     arrayEqual(fused.convState, convInput[0..., tokens...]).item(Bool.self), label)
-                XCTAssertTrue(arrayEqual(fused.state, expectedState).item(Bool.self), label)
+                XCTAssertTrue(close(fused.state, expectedState, steps: 1), label)
                 if let split {
                     let (_, checkpointState) = gatedDeltaUpdate(
                         q: q[0..., ..<split], k: k[0..., ..<split], v: v[0..., ..<split],
@@ -721,8 +744,7 @@ final class Qwen4MoETests: XCTestCase {
                             checkpoint.0, convInput[0..., split ..< (split + kernelSize - 1)]
                         )
                         .item(Bool.self), label)
-                    XCTAssertTrue(
-                        arrayEqual(checkpoint.1, checkpointState).item(Bool.self), label)
+                    XCTAssertTrue(close(checkpoint.1, checkpointState, steps: 1), label)
                 } else {
                     XCTAssertNil(fused.checkpoint, label)
                 }
@@ -1323,6 +1345,22 @@ final class Qwen4MoETests: XCTestCase {
         XCTAssertTrue(vision is Qwen4MoEMTPDraftModel)
     }
 
+    /// Drafters validate their configuration, as the model factories do for a target.
+    func testDraftersRejectAnInvalidConfiguration() async throws {
+        var root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: configurationData) as? [String: Any])
+        var text = try XCTUnwrap(root["text_config"] as? [String: Any])
+        text["indexer_compress_ratio"] = 0
+        root["text_config"] = text
+        let data = try JSONSerialization.data(withJSONObject: root)
+        for registry in [MTPDrafterTypeRegistry.shared, MTPDrafterTypeRegistry.visionLanguage] {
+            do {
+                _ = try await registry.createModel(configuration: data, modelType: "qwen4_moe")
+                XCTFail("the drafter accepted indexer_compress_ratio 0")
+            } catch ModelFactoryError.invalidConfiguration {}
+        }
+    }
+
     /// A head checkpoint keeps the head's tensors, its zero-centred norms as `1 + w` unless
     /// converted, and splits the transformers expert layout.
     func testMTPCheckpointKeepsTheHeadWithItsNorms() throws {
@@ -1431,6 +1469,25 @@ final class Qwen4MoETests: XCTestCase {
         try fused.prepare()
         XCTAssertEqual(fused.model.fusedProjectionCount, 8)
         assertBitIdentical(try prefillThenDecode(fused, prefill: 4), updated, "prepared again")
+    }
+
+    /// Threads that decode with one model validate its traces against one fusion state, which
+    /// invalidates each trace once.
+    func testConcurrentDecodersInvalidateEachTraceOnce() {
+        final class Trace: CompiledTraceInvalidating, @unchecked Sendable {
+            // Invalidations run under the fusion lock, so the count needs no lock of its own.
+            var invalidationCount = 0
+            func invalidate() { invalidationCount += 1 }
+        }
+        let fusion = Qwen4ExpTracedFusion()
+        let traces = [Trace(), Trace()]
+        DispatchQueue.concurrentPerform(iterations: 4096) { _ in
+            fusion.validate(traces, for: [true, false])
+        }
+        XCTAssertEqual(traces.map(\.invalidationCount), [1, 1])
+
+        fusion.validate(traces, for: [true, true])
+        XCTAssertEqual(traces.map(\.invalidationCount), [2, 2])
     }
 
     /// The fused sparse attention kernel against softmax attention over the same rows.

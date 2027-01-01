@@ -791,6 +791,59 @@ func testMTPIteratorUsesSingleStepWhenOnlyOneTokenRemains() throws {
     #expect(cache.offset == 4)
 }
 
+@Suite("MTP adaptive block sizing")
+struct MTPAdaptiveBlockSizingTests {
+    @Test("plain steps come first, and the next round drafts from the last step's state")
+    func plainStepThenFullBlock() throws {
+        let mainLogitTokens: [Int32] = [
+            0, 0, 5,  // prefill follow-up picks bonus 5
+            11, 12,  // two plain steps time the plain step
+            7, 7, 7, 9,  // verify of [12, 7, 7, 7]
+        ]
+        let main = MockMainModel(nextLogitTokens: mainLogitTokens)
+        let drafter = MockDrafter(draftedTokenValue: 7)
+        let cache = CountingKVCache()
+
+        var iter = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: main,
+            drafter: drafter, mainCache: [cache], parameters: GenerateParameters(maxTokens: 8),
+            blockSize: 4, blockSizing: .adaptive)
+        let tokens = (0 ..< 7).map { _ in iter.next() }
+
+        #expect(tokens == [5, 11, 12, 7, 7, 7, 9])
+        #expect(drafter.draftBlockCallCount == 1)
+        #expect(drafter.receivedSharedKVSpans == [["full_attention": 5, "sliding_attention": 5]])
+        #expect(drafter.receivedQueryOffsets == [5])
+        let telemetry = try #require(iter.speculativeDecodingTelemetry)
+        #expect(telemetry.roundCount == 1)
+        #expect(telemetry.draftTokenCount == 3)
+        #expect(telemetry.targetModelCallCount == 3)
+        #expect(telemetry.targetVerifiedTokenCount == 6)
+        #expect(telemetry.emittedTokenCount == 7)
+        #expect(cache.offset == 9)
+    }
+
+    @Test("plain steps and rounds across a sliding window match greedy decoding")
+    func matchesGreedyAcrossSlidingWindow() throws {
+        let window = 8
+        let prompt = Array(1 ... Int32(window * 3))
+        let script = mixedAcceptanceScript(drafted: 7)
+        let drafter = MockDrafter(draftedTokenValue: 7)
+
+        let (tokens, iter) = try runMTP(
+            model: PositionScriptedMainModel(script: script, slidingWindow: window),
+            drafter: drafter, prompt: prompt, maxTokens: 64, blockSizing: .adaptive)
+
+        let greedy = try runGreedy(
+            model: PositionScriptedMainModel(script: script, slidingWindow: window),
+            prompt: prompt, maxTokens: 64)
+        #expect(tokens == greedy)
+        #expect(iter.passthroughReason == nil)
+        #expect(drafter.draftBlockCallCount > 0)
+        #expect(drafter.receivedSharedKVSpans.allSatisfy { $0["sliding_attention"]! <= window })
+    }
+}
+
 @Test(
     "MTP reports the verifier's log probabilities for each emitted token only",
     arguments: [
@@ -842,6 +895,18 @@ private struct RivalBias: LogitProcessor {
     }
 }
 
+/// ``RivalBias`` that writes into the logits it receives.
+private struct InPlaceRivalBias: LogitProcessor {
+    var supportsDraftReplay = false
+
+    func prompt(_ prompt: MLXArray) {}
+    func didSample(token: MLXArray) {}
+    func process(logits: MLXArray) -> MLXArray {
+        logits[0..., 19] = logits[0..., 19] + 95
+        return logits
+    }
+}
+
 @Test(
     "MTP reports the model's log probabilities before the processors when asked",
     arguments: [
@@ -855,7 +920,14 @@ private struct RivalBias: LogitProcessor {
 func testMTPIteratorReportsTheModelLogProbabilities(
     logitTokens: [Int32], omitDrafterState: Bool, temperature: Float, expected: [Int]
 ) throws {
-    for source in [LogProbabilitySource.processed, .model] {
+    let processors: [@Sendable () -> any LogitProcessor] = [
+        { RivalBias() }, { InPlaceRivalBias() },
+        { InPlaceRivalBias(supportsDraftReplay: true) },
+    ]
+    let runs = [LogProbabilitySource.processed, .model].flatMap { source in
+        processors.map { (source, $0) }
+    }
+    for (source, processor) in runs {
         let main = MockMainModel(nextLogitTokens: logitTokens)
         main.omitDrafterState = omitDrafterState
         var iter = try MTPSpeculativeTokenIterator(
@@ -864,7 +936,7 @@ func testMTPIteratorReportsTheModelLogProbabilities(
             parameters: GenerateParameters(
                 maxTokens: expected.count, temperature: temperature, logProbabilities: 2,
                 logProbabilitySource: source, seed: 7),
-            blockSize: 4, components: .init(logitProcessorFactory: { RivalBias() }))
+            blockSize: 4, components: .init(logitProcessorFactory: processor))
 
         var tokens = [Int]()
         for _ in expected.indices {
@@ -888,6 +960,8 @@ func testMTPIteratorReportsTheModelLogProbabilities(
 /// existential assignment being a deep copy.
 private final class EmissionLog: LogitProcessor {
     var recordedTokens: [Int] = []
+    var supportsDraftReplay = false
+    private(set) var copies = 0
 
     func prompt(_ prompt: MLXArray) {}
 
@@ -898,7 +972,9 @@ private final class EmissionLog: LogitProcessor {
     }
 
     func copy() -> Self {
+        copies += 1
         let copy = EmissionLog()
+        copy.supportsDraftReplay = supportsDraftReplay
         copy.recordedTokens = recordedTokens
         return copy as! Self
     }
@@ -914,8 +990,10 @@ private final class EmissionLog: LogitProcessor {
 /// — never for [1, 2]. The probe processor is installed AFTER init so the
 /// prepare-time bonus is not recorded; the test asserts on speculation-
 /// round emissions only.
-@Test
-func testMTPVerifyLoopMutatesClassProcessorForEmittedTokensOnly() throws {
+@Test(arguments: [false, true], [Float(0), 0.6])
+func testMTPVerifyLoopMutatesClassProcessorForEmittedTokensOnly(
+    replay: Bool, temperature: Float
+) throws {
     let mainLogitTokens: [Int32] = [
         0, 0, 5,  // prefill follow-up picks bonus 5 (positions 0/1 unused, < vocab=20)
         5, 9, 1, 2,  // verify positions: only position 0 matches draft
@@ -931,7 +1009,7 @@ func testMTPVerifyLoopMutatesClassProcessorForEmittedTokensOnly() throws {
     // round count by manual `next()` calls instead of draining.
     var iter = try MTPSpeculativeTokenIterator(
         input: input, mainModel: main, drafter: drafter, mainCache: nil,
-        parameters: GenerateParameters(maxTokens: 8), blockSize: 4
+        parameters: GenerateParameters(maxTokens: 8, temperature: temperature), blockSize: 4
     )
 
     // Install probe AFTER init so the prepare-time bonus didSample (which
@@ -939,6 +1017,7 @@ func testMTPVerifyLoopMutatesClassProcessorForEmittedTokensOnly() throws {
     // processor (nil here, since no penalties were configured) rather than
     // the EmissionLog. The probe records speculation-round emissions only.
     let emissionLog = EmissionLog()
+    emissionLog.supportsDraftReplay = replay
     iter._setProcessorForTesting(emissionLog)
 
     // Manual drain — exactly 3 calls to cover prepare bonus + 1 accepted
@@ -955,6 +1034,7 @@ func testMTPVerifyLoopMutatesClassProcessorForEmittedTokensOnly() throws {
     #expect(iter.acceptedCount == 1, "only draft[0] matched")
 
     #expect(iter._processorForTesting as? EmissionLog === emissionLog)
+    #expect(emissionLog.copies == (replay && temperature == 0 ? 1 : 0))
     #expect(
         emissionLog.recordedTokens == [5, 9],
         "recordedTokens=\(emissionLog.recordedTokens) — expected one accepted draft and one correction only"
@@ -984,11 +1064,14 @@ private final class SamplingDrafter: Module, MTPDrafterModel {
 /// With context-free target and draft distributions, every emitted token is an independent draw
 /// from the target, and each draft is kept with probability `a = sum(min(p, q))`: 0.9 here, where
 /// matching sampled tokens would keep only `sum(p * q)` = 0.27. A round of three drafts keeps
-/// `(a + a^2 + a^3) / 3` of them: 0.813, against 0.12.
+/// `(a + a^2 + a^3) / 3` of them: 0.813, against 0.12. Adaptive sizing picks each block before the
+/// round draws, so it keeps the target distribution too.
 @Test(
     "Sampled speculation emits the target distribution and keeps drafts by probability ratio",
-    arguments: [false, true])
-func testMTPSampledSpeculationKeepsTargetDistribution(statefulProcessor: Bool) throws {
+    arguments: [false, true], [MTPBlockSizing.fixed, .adaptive])
+func testMTPSampledSpeculationKeepsTargetDistribution(
+    statefulProcessor: Bool, blockSizing: MTPBlockSizing
+) throws {
     let p: [Float] = [0.4, 0.3, 0.2, 0.1]
     let q: [Float] = [0.3, 0.3, 0.2, 0.2]
     func logits(_ probabilities: [Float]) -> [Float] {
@@ -1001,7 +1084,7 @@ func testMTPSampledSpeculationKeepsTargetDistribution(statefulProcessor: Bool) t
         input: LMInput(tokens: MLXArray([Int32(1), 2, 3])), mainModel: main,
         drafter: SamplingDrafter(logits: logits(q)), mainCache: nil,
         parameters: GenerateParameters(maxTokens: count, temperature: 1, seed: 11),
-        blockSize: 4)
+        blockSize: 4, blockSizing: blockSizing)
     if statefulProcessor {
         iterator._setProcessorForTesting(EmissionLog())
     }
@@ -1014,8 +1097,12 @@ func testMTPSampledSpeculationKeepsTargetDistribution(statefulProcessor: Bool) t
         let frequency = Float(tokens.count { $0 == token }) / Float(count)
         #expect(abs(frequency - probability) < 0.03, "token \(token): \(frequency)")
     }
-    let acceptance = Float(iterator.acceptedCount) / Float(iterator.proposedCount)
-    #expect(abs(acceptance - 0.813) < 0.03, "acceptance \(acceptance)")
+    if blockSizing == .fixed {
+        let acceptance = Float(iterator.acceptedCount) / Float(iterator.proposedCount)
+        #expect(abs(acceptance - 0.813) < 0.03, "acceptance \(acceptance)")
+    } else {
+        #expect(iterator.proposedCount > 0)
+    }
 }
 
 @Test
@@ -1484,7 +1571,7 @@ private func mixedAcceptanceScript(drafted: Int32, length: Int = 512) -> [Int32]
 
 private func runMTP(
     model: PositionScriptedMainModel, drafter: MockDrafter, prompt: [Int32], maxTokens: Int,
-    blockSize: Int = 4
+    blockSize: Int = 4, blockSizing: MTPBlockSizing = .fixed
 ) throws -> (tokens: [Int], iterator: MTPSpeculativeTokenIterator) {
     var iter = try MTPSpeculativeTokenIterator(
         input: LMInput(tokens: MLXArray(prompt)),
@@ -1492,7 +1579,8 @@ private func runMTP(
         drafter: drafter,
         mainCache: model.newCache(parameters: nil),
         parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0),
-        blockSize: blockSize
+        blockSize: blockSize,
+        blockSizing: blockSizing
     )
     var tokens = [Int]()
     while let token = iter.next() { tokens.append(token) }
@@ -1524,6 +1612,24 @@ private struct SequentialGreedyVerificationProcessor: LogitProcessor {
 
 @Test(arguments: [2, 4, 8], [1, 2, 5, 13, 48])
 func testMTPBatchedGreedyTokenAndCacheParity(blockSize: Int, stopAfter: Int) throws {
+    try expectGreedyParity(blockSize: blockSize, stopAfter: stopAfter, processors: [])
+}
+
+@Test(arguments: [2, 4, 8], [5, 48])
+func testMTPGreedyDraftReplayWithPenalties(blockSize: Int, stopAfter: Int) throws {
+    // A second 7 in the window loses to the other tokens, even within a single round.
+    let penalties = PenaltyProcessor(
+        repetitionContext: RepetitionContext(repetitionPenalty: 2, repetitionContextSize: 3),
+        presenceContext: PresencePenaltyContext(presencePenalty: 30, presenceContextSize: 3),
+        frequencyContext: FrequencyPenaltyContext(frequencyPenalty: 30, frequencyContextSize: 3))
+    let suppressor = try #require(SuppressTokensProcessor(tokenIds: [0]))
+    try expectGreedyParity(
+        blockSize: blockSize, stopAfter: stopAfter, processors: [penalties, suppressor])
+}
+
+private func expectGreedyParity(
+    blockSize: Int, stopAfter: Int, processors: [any LogitProcessor]
+) throws {
     let prompt: [Int32] = [1, 2, 3]
     let script = mixedAcceptanceScript(drafted: 7)
     let model = PositionScriptedMainModel(
@@ -1537,7 +1643,15 @@ func testMTPBatchedGreedyTokenAndCacheParity(blockSize: Int, stopAfter: Int) thr
     var sequential = try MTPSpeculativeTokenIterator(
         input: LMInput(tokens: MLXArray(prompt)), mainModel: referenceModel,
         drafter: MockDrafter(), parameters: parameters, blockSize: blockSize)
-    sequential._setProcessorForTesting(SequentialGreedyVerificationProcessor())
+    if !processors.isEmpty {
+        let chain = ChainedLogitProcessor(processors: processors)
+        #expect(chain.supportsDraftReplay)
+        batched._setProcessorForTesting(chain)
+    }
+    let reference = ChainedLogitProcessor(
+        processors: processors + [SequentialGreedyVerificationProcessor()])
+    #expect(!reference.supportsDraftReplay)
+    sequential._setProcessorForTesting(reference)
 
     func expectCacheParity() {
         #expect(
@@ -1572,8 +1686,8 @@ func testMTPBatchedGreedyTokenAndCacheParity(blockSize: Int, stopAfter: Int) thr
     #expect(batched.passthroughReason == nil)
     #expect(sequential.passthroughReason == nil)
     #expect(model.verifyChunkLengths == referenceModel.verifyChunkLengths)
-    let processor = try #require(
-        sequential._processorForTesting as? SequentialGreedyVerificationProcessor)
+    let chain = try #require(sequential._processorForTesting as? ChainedLogitProcessor)
+    let processor = try #require(chain.processors.last as? SequentialGreedyVerificationProcessor)
     #expect(processor.sampledTokens.starts(with: tokens.dropFirst()))
 }
 

@@ -103,14 +103,6 @@ final class Qwen4ExpTests: XCTestCase {
         XCTAssertEqual(model.reasoningConfig, QwenReasoningProtocol.tagged)
     }
 
-    // Qwen4 MoE checkpoint (qwen4_moe) support // wangqi modified 2026-12-04
-    func testRegistryCreatesModelForQwen4MoECheckpoint() async throws {
-        let model = try await LLMTypeRegistry.shared.createModel(
-            configuration: try configurationData(), modelType: "qwen4_moe")
-        XCTAssertTrue(model is Qwen4ExpModel)
-        XCTAssertEqual(model.toolCallFormat, .xmlFunction)
-    }
-
     func testConfigurationDefaults() throws {
         let text = try configuration().text
         XCTAssertEqual(text.eosTokenId, 1)
@@ -121,6 +113,34 @@ final class Qwen4ExpTests: XCTestCase {
         XCTAssertEqual(text.outputGateType, "silu")
         XCTAssertEqual(
             text.layerTypes,
+            ["linear_attention", "linear_attention", "linear_attention", "full_attention"])
+    }
+
+    func testLayerTypesNeedAPositiveInterval() throws {
+        func decode(_ edit: (inout [String: Any]) -> Void) throws -> Qwen4ExpConfiguration {
+            try JSONDecoder.json5().decode(
+                Qwen4ExpConfiguration.self,
+                from: configurationData {
+                    $0.removeValue(forKey: "layer_types")
+                    edit(&$0)
+                })
+        }
+        func assertInvalid(
+            _ edit: (inout [String: Any]) -> Void, mentioning key: String,
+            line: UInt = #line
+        ) {
+            XCTAssertThrowsError(try decode(edit), line: line) { error in
+                guard case ModelFactoryError.invalidConfiguration(let message) = error else {
+                    return XCTFail("unexpected error \(error)", line: line)
+                }
+                XCTAssertTrue(message.contains(key), message, line: line)
+            }
+        }
+        assertInvalid({ $0["full_attention_interval"] = 0 }, mentioning: "full_attention_interval")
+        assertInvalid({ $0["full_attention_interval"] = -4 }, mentioning: "full_attention_interval")
+        assertInvalid({ $0["num_hidden_layers"] = -1 }, mentioning: "num_hidden_layers")
+        XCTAssertEqual(
+            try decode { $0["full_attention_interval"] = 4 }.text.layerTypes,
             ["linear_attention", "linear_attention", "linear_attention", "full_attention"])
     }
 
@@ -190,12 +210,27 @@ final class Qwen4ExpTests: XCTestCase {
     }
 
     func testConfigurationRejectsLayoutsThePortCannotRun() throws {
+        func rope(_ values: [String: Any]) -> [String: Any] {
+            ["rope_theta": 10_000_000, "partial_rotary_factor": 0.25].merging(values) { $1 }
+        }
         let invalid: [(String, (inout [String: Any]) -> Void)] = [
             ("PLE on an attention layer", { $0["ple_layer_ids"] = [4] }),
             ("two indexer key heads", { $0["indexer_kv_heads"] = 2 }),
             ("no attention layer", { $0["full_attention_interval"] = 8 }),
             ("indexer budget below one block", { $0["indexer_budget"] = 2 }),
             ("PLE width not divisible by heads", { $0["ple_embed_dim"] = 130 }),
+            ("no attention interval", { $0["full_attention_interval"] = 0 }),
+            ("negative layer count", { $0["num_hidden_layers"] = -1 }),
+            ("zero layer count", { $0["num_hidden_layers"] = 0 }),
+            ("zero indexer compress ratio", { $0["indexer_compress_ratio"] = 0 }),
+            (
+                "negative rotary factor",
+                { $0["rope_parameters"] = rope(["partial_rotary_factor": -1]) }
+            ),
+            (
+                "huge MRoPE section",
+                { $0["rope_parameters"] = rope(["mrope_section": [11, 1 << 62, 10]]) }
+            ),
         ]
         for (label, edit) in invalid {
             XCTAssertThrowsError(try configuration(edit), label)
@@ -562,6 +597,49 @@ final class Qwen4ExpTests: XCTestCase {
         XCTAssertEqual(cache.prefix(3).map { $0.innerState().count }, [4, 4, 2])
         XCTAssertEqual(list[0].offset, 10)
         XCTAssertEqual(list[1].offset, 10)
+    }
+
+    /// The indexer keys grow with the context, so the estimate includes them. The raw keys and
+    /// the pooled blocks grow in steps of their own, so the estimate bounds what they hold just
+    /// past a step as well as on one.
+    func testEstimatorCountsTheIndexerKeys() throws {
+        let model = try referenceModel()
+        let estimator = try model.estimator(parameters: nil)
+        let indexer = try XCTUnwrap(estimator.cache.layers.first { $0.path == [3, 1] })
+        XCTAssertGreaterThan(indexer.bytesPerToken, 0)
+        // A decode step reads only part of the indexer keys, so the read estimate leaves them out.
+        let attention = GenerationEstimator(
+            cache: .init(layers: estimator.cache.layers.filter { $0.path != [3, 1] }))
+        XCTAssertEqual(
+            estimator.decode.bytes(tokens: 4_096, weightBytes: 0),
+            attention.decode.bytes(tokens: 4_096, weightBytes: 0))
+
+        for tokens in [1_024, 1_025, 1_028, 2_048, 2_049, 2_052] {
+            let cache = try model.newCache(parameters: nil)
+            _ = model(MLXArray.zeros([1, tokens], dtype: .int32), cache: cache)
+            eval(cache)
+            let indexerCache = try XCTUnwrap((cache[3] as? CacheList)?[1])
+            let held = indexerCache.innerState().reduce(0) { $0 + $1.nbytes }
+            let row = indexerCache.innerState()[0].nbytes / indexerCache.innerState()[0].dim(1)
+            XCTAssertGreaterThanOrEqual(indexer.bytes(tokens: tokens), held, "\(tokens) tokens")
+            // Within the two allocation steps the bound allows for.
+            XCTAssertLessThanOrEqual(
+                indexer.bytes(tokens: tokens), held + 2 * 256 * row, "\(tokens) tokens")
+        }
+    }
+
+    /// The status of a live cache counts the indexer keys, which its layers leave out.
+    func testCacheStatusCountsTheIndexerKeys() throws {
+        let model = try referenceModel()
+        let cache = try model.newCache(parameters: nil)
+        _ = model(MLXArray.zeros([1, 300], dtype: .int32), cache: cache)
+        eval(cache)
+        let held = KVCacheTree.leaves(in: cache, includingAuxiliary: true).reduce(0) {
+            $0 + $1.cache.innerState().reduce(0) { $0 + $1.nbytes }
+        }
+        let status = KVCacheStatus(cache: cache)
+        XCTAssertFalse(status.layers.contains { $0.path == [3, 1] })
+        XCTAssertEqual(status.memoryBytes, held)
     }
 
     func testBoundedCacheIsRefused() throws {
