@@ -1,259 +1,166 @@
-# mlx-swift-lm Upgrade — `tag-20261204` → `tag-20261208`
+# mlx-swift-lm Upgrade — `tag-20261208` → `tag-20270101`
 
-**Merged:** 2026-12-08
-**Upstream base:** `ml-explore/mlx-swift-lm` main `880ad78`, 14 upstream commits (PRs #665, #707, #708, #709, #713, #794, #843, #861, #868, #874, #875, #878, #879, #884)
-**Plus an open upstream PR:** #870 "Add Qwen4 MoE (Qwen4-35B-A3B)" by aleroot, head `27e2571` (18 commits). **The PR is OPEN upstream, not merged.** It is carried in the fork as merge `280d83b`.
-**Old fork tip:** `97c7d44` (tag-20261204) · **New:** `259118c` (merge of upstream/main) → `280d83b` (merge of PR #870)
-**Dependencies:** no move. `Package.swift` keeps mlx-swift `upToNextMinor(from: "0.33.0")` (PrismML fork). The only `Package.swift` change is upstream's `resources: [.copy("NOTICE_MLXVLM.md")]` on MLXVLM (#709).
+**Merged:** 2027-01-01
+**Upstream base:** `ml-explore/mlx-swift-lm` main `e186200`, 54 upstream commits (`880ad78..e186200`)
+**Old fork tip:** `2c31262` · **New:** `0c2c734` (merge of upstream/main)
+**Dependencies:** both axes moved. mlx-swift `0.33.0` → `0.33.1` (`4838dd679`), mlx core `v0.32.4` → `v0.32.5` (`cfc675e9e`), PrismML patch re-applied on both.
 **Local integration doc:** `helper/docs/mlx-swift.md`
-**Primary consumer:** `ai/AIChatModelMLX.swift` (also `ai/LocalModelBenchmark.swift`, `ai/tool/FunctionCall.swift`, `testcases/engines/local/MLX*Tests.swift`)
+**Primary consumer:** `ai/AIChatModelMLX.swift` (also `libs/search/MLXTextEmbedder.swift`, `libs/imagegen/`, `libs/audio/mlxaudio/` through `mlx-audio-swift`)
 
-The merge brings in 14 upstream commits and the open Qwen4 MoE PR #870. **The most important item for us is a routing
-change.** PR #870 registers `qwen4_moe` (and `qwen4_exp`) in `VLMTypeRegistry` as `Qwen4MoE`: the Qwen4Exp text stack
-plus the Qwen3-VL vision tower, which loads on demand and also takes video. The `Qwen4-35B-A3B-MLX-4bit` snapshot ships
-`preprocessor_config.json`, so `AIChatModelMLX.loadMLXContainer` now builds a **VLM** container for it. At tag-20261204
-the VLM registry had no `qwen4_moe`, so the load fell back to the LLM factory.
-- A loaded VLM container sends every turn through `predictVLM`, not `predictLLM`. The catalogue row still says
-  `text2text` / `mmodal: false`.
-- Nothing crashes and nothing is a silent ship-blocker. Prompt assembly does change for this one row (R1); that call is
-  an open question for the coordinator.
-- The rest is mostly ChatSession-only API (async tool dispatch #843, cancel-safe prefill #875, eviction #713) and
-  correctness fixes the app does not call.
-- The fork's patches all survive: 91 markers before, 94 after.
+Qwen4 MoE (PR #870) is now merged upstream, so the fork no longer carries it. Gemma, LFM2 MoE, Llama, Granite and
+Mistral 3 get faster or lighter prefill and decode, and the new core brings faster attention and low-bit kernels. No app
+source change is forced, by source reading. Most of the new session, decision-model and speculative-decoding API is not
+used by the app.
+
+Speed figures below are upstream's own, unless they say otherwise. We have not measured them.
 
 ---
 
 ## Highlights
 
 ### On-device / iOS memory & stability
-- **File-backed frozen embeddings (#708).** `ModelConfiguration.embeddingStorage` (`EmbeddingStoragePolicy`: `.automatic`
-  default, `.backed`, `.resident`).
-  - `.automatic` file-backs input-only embedding tables when the checkpoint is bigger than Metal's
-    `recommendedMaxWorkingSetSize`. Below that it keeps them resident.
-  - The app loads with `loadContainer(from: directory, ...)`, so it gets `.automatic` with no code change.
-  - Gemma 4 (VLM) and Qwen4 (its n-gram tables, PR commit `e6f025a`) implement `InputOnlyEmbeddingsProviding`.
-  - Backed tables are read on the CPU each forward: one extra CPU-GPU sync. The checkpoint files must not change
-    while the model is loaded.
-- **Cancel-safe prefill (#875):** `PrefillParameters.checksCancellation` (package) and a KVCachePlan change. Only
-  `ChatSession` uses them. The app drives `generateRecordingTokens` itself and settles its prompt cache only on a drained
-  stream, so it is unaffected.
-- **Component + session cache eviction (#713):** `ModelContainer.evict(_ components:)` and `ChatSession.evict()`. Not called
-  by the app yet (opportunity below).
-- **Rotating-cache window mask (#884):** a rotating cache with a pinned prefix (`keep > 0`) and a window narrower than the
-  cache now masks by position. The app sends no KV capacity (`maxKVSize` is always nil), so it never builds a
-  `RotatingKVCache` for chat. It only reaches models whose own config builds one (sliding-window layers).
-- **GPT-OSS sinks with quantized KV (#794):** `quantizedScaledDotProductAttention(sinks:)`. No GPT-OSS MLX row.
-- **MTP chunked prefill (#861):** an MTP target whose drafter aggregates features keeps its chunked prompt prefill.
+- **A model load can be cancelled (#883).** Cancelling the task during a load now throws `CancellationError`. The app
+  already treats that as a normal stop (R3).
+- **No quadratic mask for a single image in Pixtral and Mistral 3 (#970).** Less memory in the vision tower of Ministral 3.
+- **Caller-owned buffers are no longer wired (core #4883).** Wiring a file-backed mapping read the whole file and kept it
+  in memory.
+- **Allocator statistics race fixed (core #4885)**; `asMTLBuffer` no longer crashes on a zero-size array (mlx-swift #522).
+- **Errors inside compiled functions (mlx-swift #518, #535)** surface through `withError` instead of an index crash.
+- **KV cache accounting (#904)** counts indexer and convolution state, and a rotating cache keeps its deferred checkpoint on
+  single-token writes. The app uses its own estimate (`mlxKVCacheBytes`) and no rotating chat cache.
+- **Tables updated in place (#887)** are checked at load through `MLXArray.updateCount`. This forced mlx-swift 0.33.1.
+- **Inkling 2 audio and prefill memory (#895)**, **Qwen3-VL embedding vision-tower eviction (#905)**: no app row.
 
 ### New models
-- **Qwen4 MoE (PR #870, OPEN upstream).** The Qwen4Exp backbone moved to `MLXLMCommon/Models/Qwen4Exp.swift`, with
-  `Qwen4ExpKernels.swift` and `Qwen4ExpSparseAttention.swift` beside it.
-  - QSA decode gathers only the selected keys. Prefill uses a sparse Metal kernel; decode is fused and compiled.
-  - The FP8, oQ and per-layer quantized checkpoints load (`53fa023`). Expert-count checks throw on a bad checkpoint
-    (`73a1748`, `95d666d`, `cef7b05`).
-  - Registrations:
-    - LLM: `qwen4_exp`, `qwen4_moe`, and the new `qwen4_moe_text`.
-    - VLM: `qwen4_exp`, `qwen4_moe` → `Qwen4MoE` (images and video). The processor resolver maps both types to
-      `Qwen3VLProcessor`.
-    - MTP drafters: `Qwen4ExpMTPDraftModel` (LLM) and `Qwen4MoEMTPDraftModel` (VLM).
-  - `toolCallFormat = .xmlFunction`, `reasoningConfig = QwenReasoningProtocol.tagged`, `kvCacheStart = .deferred`.
-    A bounded KV capacity is still refused (`incompatibleCapacity`).
-- **Inkling 2 drafter self-registration (#868)** and **Qwen3-VL text/image embeddings (#665)**: `Qwen3VLEmbedding`, in
-  `MultimodalEmbeddingFactory`.
+- **Qwen4 MoE (#870, `3e07958`)** is upstream's own code now. Its four source files match upstream; we carry no delta.
+  #906 adds checks that refuse sizes that used to trap.
+- **Granite Docling V2 (#912):** document page to DocLang XML.
+- **ModernBERT embeddings (#929)** in `MLXEmbedders`.
+- **Decision models** in the new `MLXDecisions` product: d1-3B (#804), d1-omni-600M (#805, #806), GLiDE-0.4B (#947),
+  OneJev1.6-0.8B (#945), GLiNER2.5-multi-Decide (#946). The app does not link this product.
+
+### Performance
+- **Gemma 3 / Gemma 4:** the GELU gate runs as one kernel (#926; 158.8 → 163.1 tok/s on an M3 Ultra), with shared fused
+  fragments (#726). Gemma 4 MoE: #865.
+- **LFM2 MoE:** fused router kernel on decode steps (#925; 257.8 → 275.8 tok/s, same numbers).
+- **Llama, Qwen2, Phi3, Granite (#917)** and **Gemma 3n, PaliGemma, Qwen3-VL-MoE (#918):** prefill skips vocabulary rows
+  nobody reads. Shorter time to the first token, most visible on short prompts.
+- **Qwen3-VL decode RoPE (#924):** no catalogue row uses this code; Qwen3.5 has its own.
+- **mlx core v0.32.5:** few-row affine `qmv_mma` routes (#4787, #4827, #4860, #4890), fused attention for more shapes
+  (#4723, #4893) and new M5 (NAX) routes (#4682, #4712, #4781). Some kernels compile on first use.
+- **bfloat16 scalars** are created without an extra cast (mlx-swift #534).
 
 ### New capabilities / API
-- **Async tool calling (#843):** `ToolCallPolicy.dispatch: ToolDispatchOptions` (`.whenWritten`, `.concurrent`,
-  `.prefillResult`), plus `ToolCallBatch` replacing `ChatSession`'s `pendingToolCalls`. ChatSession only.
-- **Reranker support query (#878):** `RerankerModelFactory` can say whether a checkpoint is supported.
-- `ModelMemory` gains `backed` / `paged` byte counts (#708).
+- **Text turns after an image turn reuse the KV cache (#873)**, through `PreparedInputSplitting`. `ChatSession` only.
+- **ChatSession:** checkpoints inside a long user turn (#928), detach and restore the cache (#801), preamble cache fixes
+  (#951, #960).
+- **Prompt lookup decoding (#643):** `GenerateParameters.promptLookup`, off by default. Our `generateRecordingTokens`
+  ignores it.
+- **MTP:** block size chosen from measured cost (#899), verification stays batched with logit penalties (#937).
+- **Pipeline parallelism (#856)**, **guided generation** options (#749, #826, #916, #936), **MLXScripted tools** (#888).
+- **mlx-swift:** `checkpoint()` (#529), optional `rmsNorm` weight (#524), attention `windowSize`.
 
 ### Correctness fixes
-- **LFM2-VL (#709):** the vision tower (Siglip2 NaFlex) and image processor (antialiased resize, `ImagePixels`) now match
-  transformers. `prepare` chunks through `prefill.forEachChunk`.
-- **Tool calls:**
-  - #707: an unclosed reasoning span that opens on a tool call now dispatches the call.
-  - #879: GLM4 string arguments keep their whitespace.
-  - #874: a seeded continuation test.
+- **Tool arguments (#930):** local `$defs` references are followed when typing the arguments of a call.
+- **Sampling (#963):** float16 logits are normalized in float32 before top-p filtering. Changes sampled text of a few rows (R2).
+- **Log probabilities (#903)** are the model's own, before a processor edits them. Not read by the app.
+- **Images whose extent does not start at the origin (#920)** are resampled from the right place. The app always passes origin 0.
+- **Nested `image_processor` keys (#900)** in Qwen3-VL processor configs.
+- **Configuration errors (#921)** are `ModelFactoryError.invalidConfiguration`.
+- **`rope_scaling` in Qwen2 and Qwen3 MoE (#958)**; **Nomic BERT positions and NTK scaling (#966)**: no app row.
+- **Rerankers (#964)**, **ChunkedKVCache (#908)**, **LoRA loss (#973)**: not used by the app.
+- **mlx core:** out-of-bounds fixes in conv2d (#4653, #4750); affine quantization of all-negative groups (#4775).
 
 ### Build / toolchain
-- `ChatSession` uses `nonisolated(nonsending)` (Swift 6.2+; the Xcode 27 toolchain has it).
-- MLXVLM gains a resource bundle (`NOTICE_MLXVLM.md`).
-- No toolchain floor moved.
+- mlx-swift is required from `0.33.1`. The fork keeps `.package(path: "../mlx-swift")`.
+- **JACCL is a package trait.** It is opt-in in mlx-swift-lm (#891) and on by default in mlx-swift (#517). The Mac app is
+  expected to keep compiling it, as before; iOS gets the stub.
+- New product `MLXDecisions`.
 
 ### Tests
-- New suites: `Qwen4MoETests`, `Qwen4MoECheckpointTests`, `Qwen4MoEReferenceValues`, `ToolCallBatchTests`,
-  `CancelledPrefillTests`, `FileBackedEmbeddingTests`, `RotatingKVCacheWindowMaskTests`, `LFM2VLImageProcessingTests`,
-  `LFM2VLProcessorTests`, `Siglip2NaFlexTests`, `Qwen3VLContinuationTests`.
-- Python reference generators: `tools/qwen4-moe-reference.py`, `tools/qwen4-moe-checkpoint-reference.py` and
-  `tools/lfm2_vl_test_vectors.py`.
+- Fork patch markers: 96 before, 96 after. One marked Qwen4 test was dropped (upstream's suite covers the types) and one
+  comment was added in `ChatSession.swift`.
+- The upstream test `testCustomMessageGeneratorsPreserveToolMetadata` is back; the fork's tool envelope passes it.
 
 ---
 
-## Conflicts and fork patches (P3, P5)
+## Conflicts and fork patches (P3, P4)
 
-| File | Resolution |
-|---|---|
-| `MLXLMCommon/ChatSession.swift` | Took upstream. #843 replaced `pendingToolCalls` with `toolCalls.take()` / `ToolCallBatch`. The fork's comment-only "Merge note 2026-08-10" was dropped; all 5 fork markers kept. |
-| `MLXVLM/Models/LFM2VL.swift` | Kept the 4 fork processor patches (2026-04-13): flat tool specs, JSON-string `arguments` turned into a dict, system content unwrapped to a string plus the tool-format instruction, decoded-prompt log. They now run before #709's `promptTokens(...)`, which gained a `tools:` parameter. +3 markers (2026-12-08). No `#if os(iOS)` chunking is needed: upstream `prepare` chunks. |
-| `Tests/MLXLMTests/LFM2VLProcessorTests.swift` | Upstream's `imageTextInAToolSpecIsText` (#709) expects the nested OpenAI spec. Adapted to the fork's flat spec (+1 marker). The flatten stays, per the P4 decision. |
-| `MLXLLM/LLMModelFactory.swift` | The fork's `qwen4_moe` → Qwen4Exp line (2026-12-04) is replaced by PR #870's identical registration plus `qwen4_moe_text` (-1 marker). |
-
-Patch inventory (`git grep -c "wangqi modified" -- Libraries Tests Package.swift`): **91 in 28 files at `97c7d44` → 94 in 28 files at `280d83b`**.
-- LLMModelFactory -1: absorbed by PR #870.
-- LFM2VL +3 and LFM2VLProcessorTests +1: merge adaptation.
-- Every other file has an identical count. Class 3 (silently vanished patches): none. Restored: none.
-- `ChunkedPrefill.swift` is unchanged. `chunkedVLMPrefill` has no library caller left; its only caller is app test
-  `MLXVLMLongPromptTests`.
-- The fork's tool-call patches (fallbackParser chain, `generateRecordingTokens` + `fallbackToolCallParser`,
-  `TokenLoopHandler`, Gemma4FunctionParser, MiniCPM5 override) are untouched by #707/#843/#879.
-
-**PR carry:** #870 is merged from its open head `27e2571`. The next upgrade must reconcile the fork with whatever #870
-becomes when it lands upstream: a rebased or squashed PR will conflict with `280d83b` across `Qwen4Exp*.swift`,
-`Qwen4MoE*.swift`, both factories and `VLMProcessorLoadingRegistry.swift`. **Take upstream's merged version whole.**
-The fork has no patches inside those files.
-
-## Dependencies (P4)
-No dependency move, decided in P4:
-- Upstream and PR #870 leave `Package.swift`'s requirements alone.
-- The app's swift-jinja 3.2.1 renders the Qwen4 `chat_template.jinja`, including tool-call history. #118 only matters
-  for 2.4.2.
-- mlx-swift #532 (an M5 crash) needs a prefill chunk of at least 1024. Every MLX catalogue row uses `n_batch` 256 or 64.
+- **Upstream taken whole:** both model factories, `MLXVLM/README.md`, `Qwen4ExpMTP.swift`, `Models/Qwen4Exp.swift`,
+  `Qwen4MoEMTP.swift`, and the Qwen4 tests.
+- **`Load.swift`:** upstream's cancellation check, then our supported-bits guard (1-bit stays allowed).
+- **`Package.swift`:** our path dependency and swift-syntax floor, upstream's JACCL trait and `MLXDecisions`.
+- **Kept:** cache reuse with an all-ones mask in `ChatSession`. #873 drops that mask from GLM-OCR, LFM2-VL, Inkling 2 and
+  others; FastVLM, PaliGemma and DiffusionGemma still attach one.
+- **PrismML patch:** the bias-free route moved into the new `dispatch_qmm_t`. Upstream #4741 reordered a kernel template list
+  without a git conflict, which would have broken our bias-free kernels silently; fixed in core `7481cabe6`, with a new test case.
 
 ---
 
 ## iOS / On-Device Impact Summary
 
-| Area | Effect on iOS |
-|------|---------------|
-| Qwen4 MoE (#870) | Mac only by size: 34.9 GB, the row is in `config/macos*` only. The fused/QSA Metal kernels are JIT and add nothing to the iOS build. |
-| Embedding storage (#708) | `.automatic` on iPhone/iPad: Gemma 4 E2B/E4B file-back their tables only when the checkpoint exceeds the device's Metal working set. Most rows stay resident. A backed table costs one CPU-GPU sync per forward, so decode is a little slower and memory is lower. |
-| LFM2-VL (#709) | LFM2.5-VL 1.6B/3B image preprocessing now matches transformers. Image token counts and outputs can differ from tag-20261204. |
-| Prefill / cache (#875, #884, #861) | No app path reaches them (no ChatSession, no KV capacity, no MLX MTP). |
-| Tool calls (#707, #879, #843) | #707 can recover a call that was previously lost inside an unclosed `<think>`. #843 is ChatSession-only. |
-| Build | MLXVLM resource bundle. Build both schemes. |
+| Catalogue row | What changes | Same greedy text expected? |
+|---|---|---|
+| `gemma-4-e2b` | faster decode (#926, #726) | yes (upstream) |
+| `LFM2.5-8B-A1B` | faster decode (#925) | yes, bit-exact (upstream) |
+| `granite-4.2-3b`, `MiniCPM5-1B`, `MiniCPM5-2B` | faster prefill (#917) | yes |
+| `Ministral-3-3B` | less memory per image, fused attention (#970) | small numeric change on image turns |
+| `Bonsai-4B-mlx-1bit`, `Ternary-Bonsai-2-2B` / `-4B`; Mac `Ternary-Bonsai-2-9B`, `2.5-27B` | float32 top-p (#963) | greedy yes; sampled text may differ |
+| `Qwen4-35B-A3B-MLX-4bit` | upstream code instead of the carried PR; `$defs` tool arguments (#930) | yes |
+| LFM2-VL, GLM-OCR rows | no all-ones mask attached (#873) | yes |
+| `embeddinggemma-300m-mlx` | fused GeGLU | rounding only |
+| FLUX.2 images, MLX audio | core and mlx-swift move only | parity and audio runs decide |
+| All rows | new core kernels | small numeric differences possible |
 
 ---
 
-## Risk Assessment — **6 identified risks** (2 medium, 4 low)
+## Risk Assessment — 6 identified risks (2 medium, 4 low)
 
-### R1 — Qwen4-35B-A3B-MLX-4bit now loads as a VLM and runs through `predictVLM` (MEDIUM)
-**What changed:**
-- `loadMLXContainer` sees `preprocessor_config.json` and asks `VLMModelFactory` first. It now succeeds (`qwen4_moe` →
-  `Qwen4MoE`), so `vlmContainer` is set and `predict` routes on `useVLM = vlmContainer != nil`.
-- The model is the same `Qwen4ExpModelInner`. The vision tower is an on-demand component and is not loaded for text.
-- Tool format (`.xmlFunction`), reasoning protocol, the row's tool/think tags, `prefill.stepSize = 256` and the memory
-  budget are the same on both paths.
+### R1 — New low-bit dispatch and attention routes in the core (MEDIUM)
+Every quantized row runs through changed kernel selection, and our bias-free patch sits inside it.
+*Verify:* `QuantizationTests` (12 of 12 passed on the new base); the Bonsai rows; FLUX.2 parity; the audio runner.
 
-**What differs is prompt assembly:**
-- `predictVLM` builds `Chat.Message`s from `buildMessagesFromHistory`, which keeps only role + string content.
-- It does not go through `PromptAssembler.assemble`, so earlier turns' native `tool_calls` / `tool_call_id` messages
-  are flattened.
-- It emits no `[CtxBudget]` trace, and pending tool responses go in as `.tool(content)` without ids. In-turn
-  iterations are still replayed with ids.
-- This is how every VLM row (Qwen3.5, Gemma 4, LFM2.5-VL) already behaves. For this row it is a change from
-  tag-20261204.
-- A lazy first predict without `load_model` now throws "Model auto-detected as VLM. Please resend your message." once.
+### R2 — Sampled text changes for float16 rows (MEDIUM)
+The five Bonsai rows above have float16 head scales, so top-p now filters on more exact numbers.
+*Verify:* generate and tool-call regression of those rows. Judge the answers, not text equality.
 
-**Verify:**
-- `run_model_tests.py --mlx-only --tool-call --only Qwen4-35B-A3B-MLX-4bit` plus a 3-turn tool chat on the Mac.
-- Check that the log shows `[MLX-VLM] toolCallFormat=xmlFunction`, and compare with the tag-20261204 rows.
+### R3 — Stop during a model load (LOW)
+Before, the load finished and the model stayed loaded. Now it stops, and the next message loads again.
+*Verify:* send, press Stop while the model loads, send again: no error, and an answer.
 
-**Status:** open question for the coordinator (handoff-P6).
+### R4 — Qwen4 on upstream's code (LOW)
+The new size checks accept the catalogue snapshot by reading its `config.json`; it was not loaded here.
+*Verify:* the Mac-only regression row, text and image.
 
-### R2 — Qwen4 prompt-cache reuse never engages (LOW, pre-existing)
-**Problem:**
-- Qwen4 attention layers hold `CacheList(KVCacheSimple, Qwen4ExpIndexerKeyCache)`. `CacheList` never overrides
-  `BaseKVCache.offset`, so its offset reads 0.
-- Linear layers are `MambaCache` (now `MambaCache(size: 4)` on n-gram/PLE layers, still an `ArraysCache`, so they
-  classify as recurrent).
-- `MLXPromptCacheReuse.attentionOffset` is therefore 0, and `decide` returns `.rebuild(ledgerDrift)`. `settlePromptCache`
-  then drops the cache with `ledgerCannotDescribeCache`. Every turn re-prefills the whole prompt.
-- This is the safe direction, and it is the same as on tag-20261204's LLM path, which used the same cache topology.
-  The PR's `rewindSpeculativePromptCache` now reads `maxTrimCount` for cache lists, but that does not reach the app.
+### R5 — First-use kernel compilation (LOW)
+More kernels compile on first use, so the first answer after an update can start later.
+*Verify:* time to the first token on a cold and a warm run.
 
-**Verify:** `MLXPromptCacheReuseTests/testACompositeCacheEntryFallsToRebuildRatherThanGuessing` pins the behaviour. On the
-Mac, a 2-turn Qwen4 chat logs `[MLX-KVREUSE] decision=rebuild reason=ledgerDrift` (or `noCache`), never a reuse.
-
-### R3 — Qwen4 before/after performance comparability (MEDIUM)
-**Problem:** the pre-upgrade numbers (Mac mini M4 Pro 64 GB, Qwen4-35B-A3B-MLX-4bit) were measured on the LLM path with
-the fork's own Qwen4Exp:
-
-| Context | Decode (tok/s) | Prefill (tok/s) |
-|---|---|---|
-| 1K | 46.9 | 570 |
-| 32K | 19.2 | 483 |
-| 125K | 7.5 | 257 |
-
-After the upgrade the same benchmark runs through `Qwen4MoE`, because `LocalModelBenchmark` builds a 2-D input with an
-all-ones mask for a VLM container and `prepareText` strips the batch axis. It also uses the PR's fused decode and sparse
-prefill kernels. A difference is therefore kernel plus wrapper, not wrapper alone.
-
-**Verify:** rerun the same 1K/32K/125K benchmark and record the after numbers next to these. If decode drops, rerun
-once with the VLM registration bypassed (the routing fix from R1) to separate the two causes.
-
-### R4 — `.automatic` embedding storage on iOS and near-limit Macs (LOW)
-**Problem:**
-- Where the checkpoint exceeds `recommendedMaxWorkingSetSize`, input tables become file-backed. That is mmap over the
-  model files; the policy notes "Keep checkpoint contents unchanged while the model is in use".
-- That costs one CPU-GPU sync per forward.
-- A model folder that iCloud can evict while it is loaded would be a crash vector. Model folders are normally local.
-- Qwen4 4-bit (34.9 GB) on a 48 GB Mac is close to the working set. On the 64 GB mini it stays resident.
-
-**Verify:** on device, load Gemma 4 E2B and check the `embedding-storage` MLX log line, decode tok/s against
-tag-20261204, and `ModelMemory.backed`. Also check that `models/mlx` resolves to a local directory.
-
-### R5 — LFM2-VL image path rework (#709) under the kept flat-tool patch (LOW)
-**Problem:** the vision tower and processor were rewritten, and the fork's 4 processor patches now run before the new
-`promptTokens(tools:)`.
-
-**Verify:**
-- `run_model_tests.py --mlx-only --tool-call --only LFM2.5-VL-1.6B`, and the same for 3B.
-- An image-description row for both models.
-- The fork `swift test --filter LFM2VLProcessorTests` (green in P3b: 153 tests, 2 known issues).
-
-### R6 — MLXVLM resource bundle / build (LOW)
-**Problem:** `Package.swift` adds `resources: [.copy("NOTICE_MLXVLM.md")]`, so MLXVLM now ships a resource bundle into
-every target that links it.
-
-**Verify:** build both `AIAssistant` (iOS) and `AIAssistantMac` schemes, and the App Store export validation in the next
-deploy.
+### R6 — Stricter configuration errors (LOW)
+The `config.json` of all 26 local snapshots was read and none trips a new check. Models a user adds were not checked.
+*Verify:* every catalogue row loads in the regression.
 
 ---
 
 ## Opportunities (not built)
 
-| Upstream feature | Consumer that would use it | Value |
-|---|---|---|
-| Qwen4 MTP drafter (`Qwen4ExpMTPDraftModel` / `Qwen4MoEMTPDraftModel`) | `AIChatModelMLX` generate path (no MLX MTP wiring today) | Speculative decode for the 35B row. Needs a checkpoint with `mtp.*` weights: the unsloth snapshot has 0 of 2604 tensors. |
-| Qwen4 MoE image + video input | Qwen4 MLX catalogue row (`mmodal`, `model_type: image2text`) + `predictVLM` video frames | MLX parity with the GGUF row's image input, plus native video (the app sends sampled frames as images today). |
-| `embeddingStorage: .backed` | `loadMLXContainer` passing a `ModelConfiguration` for Gemma 4 E2B/E4B on iPhone | Lower resident memory for the large per-layer embedding tables. Fewer jetsams on 6-8 GB devices, at some decode cost. |
-| Component eviction (#713, `ModelContainer.evict`) | `handleMemoryWarning` / backgrounding in `AIChatModelMLX` | Drop the on-demand vision tower (or the session cache) under memory pressure instead of unloading the whole model. |
-| Async tool dispatch (#843) | Only if the app adopts `ChatSession`; `ToolChainUnit` runs tools today | Overlaps tool latency with generation. Low value while the app drives `generate` itself. |
-| Descend into `CacheList` for prompt reuse | `MLXPromptCacheReuse.attentionOffset` | Qwen4 multi-turn reuse instead of full re-prefill: about 66 s per round saved at 32K, at 483 tok/s. Needs `Qwen4ExpIndexerKeyCache` offset checks and a measurement. |
-| Qwen3-VL embeddings (#665), reranker support query (#878) | `RelevanceScorerFactory` / knowledge-base search | On-device multimodal retrieval. A product decision. |
+| Item | What it would give |
+|---|---|
+| `splitPreparedInput` (#873) | cache reuse after an image turn in `predictVLM`, which rebuilds today |
+| `promptLookup` (#643) | faster answers that repeat the prompt; `generateRecordingTokens` must honour it first |
+| ModernBERT (#929) | a small multilingual embedding row, once its thresholds are measured |
+| Granite Docling V2 (#912) | document pages with tables and layout; needs a DocLang renderer |
+| JACCL trait off | less unused code in the Mac app |
 
 ---
 
 ## Verification
 
-- **Fork gate:**
-  - P3: `swift build` → "Build complete! (64.36 secs.)".
-  - `swift test --filter "ToolTests|TokenStreamDecoder|ChatTests|LFM2VLProcessorTests|ChatSessionTests"` → XCTest
-    `ChatSessionTests` 125 tests, 0 failures.
-  - P3b (adapted test) → "Test run with 153 tests in 4 suites passed … with 2 known issues" (MiniCPM5, pre-existing).
-- **Not run yet** (the Mac is shared; the coordinator runs these):
-  - Both app schemes.
-  - `swift test --filter "Qwen4MoE|Qwen4Exp|ToolCallBatch|CancelledPrefill|FileBackedEmbedding|RotatingKVCacheWindowMask"`.
-  - App unit suites `MLXPromptCacheReuseTests MLXVLMLongPromptTests MLXReasoningStreamTests MLXFinalStatsTests MLXMemoryBudgetTests MLXKVCacheEstimateTests MLXAssistantReplayTests`.
-  - The MLX regression sweep, and the Qwen4 before/after benchmark (R3).
-- **Not verifiable on macOS:** the R4 iOS embedding-storage behaviour and jetsam headroom (device only).
+- `mlx-swift`: `swift build` OK; `QuantizationTests` 12 of 12.
+- `mlx-swift-lm`: `swift build` OK; `ToolTests` and `MiniCPM5ToolCallParserTests` 133 passed with 2 known issues; fork-patch
+  suites 105 passed.
+- iOS and macOS apps build. Regression equals the 2027-01-01 baselines (passed/failed/skipped): generate 27/0/0, tool-call 17/0/2,
+  reasoning 19/0/0, the 3 Mac-only rows pass every mode, audio 29/0/0 and Ming 1/0/0, FLUX.2 parity and VLM long prompt 40/0/12.
 
 ## Follow-ups
-1. Build both schemes (`AIAssistant` iOS, `AIAssistantMac`).
-2. Settle R1. Then run the Qwen4 MLX tool-call regression row and the 1K/32K/125K benchmark (R3).
-3. Run `testcases/engines/local/MLXVLMLongPromptTests.swift` on macOS (`AIAssistantMacUnitTests`) and on a device for the LFM2-VL rework (R5).
-4. Update `helper/docs/mlx-swift.md`:
-   - Qwen4 now loads as a VLM through PR #870, not through the fork registry line.
-   - The PR-carry note.
-   - The patch count (94).
-5. Next upgrade: reconcile with the merged form of #870 (see "PR carry").
+None open: the results are filled in here and in `UPGRADING.md`, and `helper/docs/mlx-swift.md` names this version.

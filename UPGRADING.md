@@ -3,9 +3,9 @@
 Records the current pinned state of the three self-managed MLX repos so a future upgrade knows exactly what it is
 starting from. Update this file on every upgrade (it is part of the `thirdparty-upgrade` skill's `mlx` deliverables).
 
-**Last updated:** 2026-12-08
+**Last updated:** 2027-01-01
 
-> These three are **independent local git repos** under `thirdparty/` (not app submodules). The app
+> These three are **app submodules** under `thirdparty/` (since 2026-12-04), each on our own fork. The app
 > (`AIAssistant.xcodeproj`) wires them as local SwiftPM packages; a root-level `XCLocalSwiftPackageReference` for
 > `thirdparty/mlx-swift` overrides the GitHub `mlx-swift` for **both** live consumers (`mlx-swift-lm` and
 > `mlx-audio-swift`). After resolution, `Package.resolved` must contain **no** `ml-explore/mlx-swift` entry.
@@ -16,18 +16,18 @@ starting from. Update this file on every upgrade (it is part of the `thirdparty-
 
 | Repo | Remote (origin) | Branch | HEAD | Role |
 |------|-----------------|--------|------|------|
-| `thirdparty/mlx-swift-lm` | `wangqi/mlx-swift-lm` | `main` (= `tag-20261208`) | see the 2026-12-08 history row (merges `259118c` + `280d83b` + docs) | LLM/VLM layer (the package upgraded every 7-10 days) |
-| `thirdparty/mlx-swift`    | `wangqi/mlx-swift` (+ `upstream` = `ml-explore/mlx-swift`) | `main` (= `prism-1bit-0.33.0`) | `02a4a944` | Swift API + vendored mlx-core; carries the PrismML patch |
-| `thirdparty/mlx`          | `wangqi/mlx` (+ `prism` = `PrismML-Eng/mlx`, `upstream` = `ml-explore/mlx`) | `main` (= `prism-1bit-0.32.4`) | `743ae9056` | mlx-core C++ fork; holds the PrismML bias-free (`affine_sym`) patch |
+| `thirdparty/mlx-swift-lm` | `wangqi/mlx-swift-lm` | `main` (= `tag-20270101`) | see the 2027-01-01 history row (merge `0c2c734` + docs) | LLM/VLM layer (the package upgraded every 7-10 days) |
+| `thirdparty/mlx-swift`    | `wangqi/mlx-swift` (+ `upstream` = `ml-explore/mlx-swift`) | `main` (= `prism-1bit-0.33.1`) | `da1f2f81b` | Swift API + vendored mlx-core; carries the PrismML patch |
+| `thirdparty/mlx`          | `wangqi/mlx` (+ `prism` = `PrismML-Eng/mlx`, `upstream` = `ml-explore/mlx`) | `main` (= `prism-1bit-0.32.5`) | `528d3e52b` | mlx-core C++ fork; holds the PrismML bias-free (`affine_sym`) patch |
 
 Since 2026-10-17 `main` in both forks is the PrismML line: it was a stale June snapshot of upstream `main` and an
 ancestor of the `prism-1bit-*` branches, so it was fast-forwarded to them. It no longer mirrors upstream; a future
 move still branches `prism-1bit-<ver>` off the new release tag and fast-forwards or merges `main` afterwards. The
-previous branches (`prism-1bit-0.32.3` @ `2a7e24b`, `prism-1bit-0.32.2` @ `7591f4029`, `prism-1bit-0.31.4` @
+previous branches (`prism-1bit-0.33.0` @ `02a4a944`, `prism-1bit-0.32.4` @ `743ae9056`, `prism-1bit-0.32.3` @ `2a7e24b`, `prism-1bit-0.32.2` @ `7591f4029`, `prism-1bit-0.31.4` @
 `37b3ca1`, `prism-1bit-0.31.1` @ `48db7fe5`) are kept for rollback.
 
 ### Engine version surfaced in the app
-- `LocalModelEngineInfo.mlxSwiftInfo.version` = `"20261208"` (`views/settings/models/LocalModelAboutView.swift`).
+- `LocalModelEngineInfo.mlxSwiftInfo.version` = `"20270101"` (`views/settings/models/LocalModelAboutView.swift`).
 
 ---
 
@@ -37,14 +37,14 @@ previous branches (`prism-1bit-0.32.3` @ `2a7e24b`, `prism-1bit-0.32.2` @ `7591f
 
 | Axis | Value | Where it lives |
 |------|-------|----------------|
-| **Swift-package version** (git tag / API surface) | **0.33.0** (`7ede4fd6`) | the `mlx-swift` release tag our fork branch `prism-1bit-0.33.0` is based on. Upstream `mlx-swift-lm` pins `.upToNextMinor(from: "0.33.0")` (#720) |
-| **Vendored mlx-core (C++)** | **v0.32.4** (`36969c094`) | `thirdparty/mlx-swift/Source/Cmlx/mlx` gitlink (`743ae9056`) + `mlx/version.h` (`MLX_VERSION 0.32.4`); the base of `thirdparty/mlx` `prism-1bit-0.32.4` |
+| **Swift-package version** (git tag / API surface) | **0.33.1** (`4838dd679`) | the `mlx-swift` release tag our fork branch `prism-1bit-0.33.1` is based on. Upstream `mlx-swift-lm` pins `.upToNextMinor(from: "0.33.1")` (#887) |
+| **Vendored mlx-core (C++)** | **v0.32.5** (`cfc675e9e`) | `thirdparty/mlx-swift/Source/Cmlx/mlx` gitlink (`528d3e52b`) + `mlx/version.h` (`MLX_VERSION 0.32.5`); the base of `thirdparty/mlx` `prism-1bit-0.32.5` |
 
 An older core can back a newer Swift API, so check both axes on every merge: the required tag can move the core
-too (`git -C thirdparty/mlx-swift ls-tree <tag> Source/Cmlx/mlx`). 0.32.3 and 0.33.0 both did, which is why
-2026-10-17 and 2026-10-30 moved both. To verify the current pair: the required tag is the comment above
+too (`git -C thirdparty/mlx-swift ls-tree <tag> Source/Cmlx/mlx`). 0.32.3, 0.33.0 and 0.33.1 all did, which is why
+2026-10-17, 2026-10-30 and 2027-01-01 moved both. To verify the current pair: the required tag is the comment above
 `.package(path: "../mlx-swift")` in this repo's `Package.swift`; the core is
-`grep MLX_VERSION_ thirdparty/mlx-swift/Source/Cmlx/mlx/mlx/version.h` (0 / 32 / 4).
+`grep MLX_VERSION_ thirdparty/mlx-swift/Source/Cmlx/mlx/mlx/version.h` (0 / 32 / 5).
 
 ### Base on the release tag, not `mlx-swift` `main`
 Releases are the tested combination of Swift sources, mlx-c and mlx-core. The iOS blocker that first forced this
@@ -60,6 +60,9 @@ each move.
 - 2026-10-30: Swift `0.33.0` / core `v0.32.4`. Forced by #720 (`.upToNextMinor(from: "0.33.0")`): upstream
   deleted `CompileOverloads.swift` because mlx-swift 0.33's own `compile` returns `@Sendable` closures (#469), and
   #746 uses `Memory.bufferSize`, new in 0.33. mlx-c moved to v0.8.0 (`a26f2d58`).
+- 2027-01-01: Swift `0.33.1` / core `v0.32.5`. Forced by #887: the loader reads `MLXArray.updateCount`, new in 0.33.1
+  (ml-explore/mlx-swift#535). mlx-c moved to `663004b7` (v0.8.0 + 2 commits). 0.33.1 also makes JACCL a package trait,
+  on by default (ml-explore/mlx-swift#517); `mlx-swift-lm` passes its own opt-in JACCL trait on (#891).
 
 ---
 
@@ -182,9 +185,9 @@ slowdown into an uncatchable process abort.
    and asserts a rebuild; the fork reuses, so the fork's copy is renamed
    `testExactPrefixReuseWithAnAllOnesMaskIsNotVetoed` and asserts the suffix is smaller than the
    rendered prompt. Expect this collision on every future merge. Upstream removed the mask from
-   Qwen3-VL itself in PR #549, and from FastVLM, Gemma 3, Gemma 4, Mistral 3 and SmolVLM in #700
-   (2026-10-17), but **Pixtral, Idefics3, MuseGlimmer, GlmOcr and PaliGemma still attach one**, so the
-   relaxation remains load-bearing — do not "resolve" this by taking upstream's assertion.
+   Qwen3-VL itself in PR #549, and from Gemma 3, Gemma 4, Mistral 3 and SmolVLM in #700
+   (2026-10-17), and #873 (2027-01-01) from GLM-OCR, LFM2-VL and others, but **FastVLM, PaliGemma and DiffusionGemma
+   still attach one**, so the relaxation remains load-bearing — do not "resolve" this by taking upstream's assertion.
 
 2. **The reduced input preserves the rank `prepare` produced.** All three reuse branches built
    `LMInput(tokens: MLXArray(Array(promptTokenIds[...])))`, which is always 1-D because the ids came
@@ -250,12 +253,21 @@ ships one `model.safetensors` alongside a stale index naming two shards.
   quantization support (Metal)", by PrismML's author, between v0.32.2 and v0.32.4) **is** PrismML commit 1 plus
   commit 2's `K == 64 && bits >= 2` `qmv_quad` guard. Plain 1-bit affine (`Bonsai-4B-mlx-1bit`) now runs upstream's
   kernels; those two cherry-picks resolve to the base and are skipped as empty on every future move.
-- **`thirdparty/mlx` branch `prism-1bit-0.32.4`** (off `36969c094`, v0.32.4): `5c30ce419` host support for
-  bias-free 1/2-bit affine qmv (was `41bbd1896`), `1c0bb0310` the `affine_sym` kernel port into the core (was
-  `7591f4029`), `743ae9056` `PRISM-PATCH.md` (base, overlap with #3161, conflict resolutions). Scope: quantization
-  path only. Two changes in `1c0bb0310`: `qmv_fast_impl` gained `bool partial_rows` upstream (#4516), so
+- **`thirdparty/mlx` branch `prism-1bit-0.32.5`** (off `cfc675e9e`, v0.32.5): `e501287a2` host support for
+  bias-free 1/2-bit affine qmv (was `5c30ce419`), `9bf390b9d` the `affine_sym` kernel port into the core (was
+  `1c0bb0310`), `7481cabe6` the kernel template order fix (new), `8ac96ba97` and `528d3e52b` `PRISM-PATCH.md` (the
+  v0.32.4 and v0.32.5 records). Scope: quantization path only.
+- **v0.32.5 changed the code under the patch in two places.** (1) Upstream moved the transposed route into
+  `dispatch_qmm_t`; the `affine_sym` mapping lives there now, ahead of upstream's new `qmv_mma` / NAX split-k routes,
+  which have no bias-free kernels. (2) Upstream #4741 reordered the `affine_qmv*` template list with **no git
+  conflict**, so the `affine_sym_*` kernels read `batched` and `partial_rows` from the wrong slots. The order is now
+  `type, group_size, bits, has_global_scale, batched, partial_rows, results_per_simdgroup`. On every move, compare
+  the `affine_sym_*` template list with the host's argument order; the rows=60 test case catches a mismatch.
+- `Source/Cmlx/mlx-conditional/quantized_conditional.cpp` in mlx-swift 0.33.1 is a **copy** of the core's
+  `cpu/quantized.cpp` (temporary upstream Mac Catalyst fix), so the CPU refusal of bias-free input is ported there by hand.
+- Two changes made by the v0.32.4 port (then `1c0bb0310`): `qmv_fast_impl` gained `bool partial_rows` upstream (#4516), so
   `bias_free` is now its 5th template parameter and `affine_sym_qmv_fast` / `affine_sym_qmv` take 7 template
-  args (`type, group_size, bits, batched, partial_rows, has_global_scale, results_per_simdgroup`); and
+  args (order above); and
   `dispatch_qmv` now keeps `affine_sym` off the `qmv_wide` route. Since `prism-1bit-0.32.2`, `use_qmv_wide`
   had sent a bias-free call with `2 <= M < vector_limit` to a non-existent `affine_sym_qmv_wide` kernel (JIT
   failure); it now falls through to plain qmv, as `qmv_quad` does.
@@ -264,19 +276,19 @@ ships one `model.safetensors` alongside a stale index naming two shards.
   `mlx-generated/` files (PrismML's mlx-swift), so `tools/update-mlx.sh` would have deleted them with no build
   error. Ported from PrismML-Eng/mlx `4fc91df60`. After every regeneration,
   `grep -c affine_sym Source/Cmlx/mlx-generated/metal/quantized.h` must be >= 3.
-- **`thirdparty/mlx-swift` branch `prism-1bit-0.33.0`** (off the `0.33.0` tag `7ede4fd6`), commit `02a4a944`:
-  `Source/Cmlx/mlx` gitlink → `743ae9056`; `Source/Cmlx/mlx-c` at the tag's `a26f2d58` (v0.8.0); only **2**
+- **`thirdparty/mlx-swift` branch `prism-1bit-0.33.1`** (off the `0.33.1` tag `4838dd679`), commit `da1f2f81b`:
+  `Source/Cmlx/mlx` gitlink → `528d3e52b`; `Source/Cmlx/mlx-c` at the tag's `663004b7` (v0.8.0 + 2); only **2**
   `Source/Cmlx/mlx-generated/` files regenerated (`metal/quantized.h`, `quantized.cpp`; the `quantized_nax.*`
   files no longer differ because the 1-bit nax kernels are upstream's); `.gitmodules` url → `wangqi/mlx`;
-  `Package.swift` `.define("FMT_CONSTEVAL", to: "")`; `QuantizationTests` (+3 fork tests, 11 total). The
+  `Package.swift` `.define("FMT_CONSTEVAL", to: "")`; `QuantizationTests` (+3 fork tests, 12 total, Swift Testing since 0.33.1). The
   `Source/Encuda` `#if os(Linux)` gate is still present at the tag.
 - **`thirdparty/mlx-swift-lm/Package.swift`**: `mlx-swift` dependency is `.package(path: "../mlx-swift")`.
 - **Regression guard:** the fork delta is additive + gated: only the `bias_free` template parameter (default
   `false`) and the `mode == "affine_sym"` routes; every biased path, 1-bit included, is upstream's code. Proven by
-  `thirdparty/mlx-swift/Tests/MLXTests/QuantizationTests.swift` — `testBitExactRegression` (2/4/8-bit),
-  `testLowBitReconstruction` (bits=1 binary round-trip; bits=1/2 matmul consistency) and
-  `testBiasFreeLowBitMatchesDerivedBias` (`biases: nil` == the explicit derived bias on the `qmv_fast` and
-  plain `qmv` paths; the only coverage of the bias-free kernels).
+  `thirdparty/mlx-swift/Tests/MLXTests/QuantizationTests.swift` — `bitExactRegression` (2/4/8-bit),
+  `lowBitReconstruction` (bits=1 binary round-trip; bits=1/2 matmul consistency) and
+  `biasFreeLowBitMatchesDerivedBias` (`biases: nil` == the explicit derived bias on the `qmv_fast` and
+  plain `qmv` paths, with partial rows; the only coverage of the bias-free kernels).
 
 ---
 
@@ -285,7 +297,7 @@ ships one `model.safetensors` alongside a stale index naming two shards.
 | Consumer | Depends on `mlx-swift`? | Notes |
 |----------|-------------------------|-------|
 | `thirdparty/mlx-swift-lm` | yes (local path dep) | the package this file lives in |
-| `thirdparty/mlx-audio-swift` | yes — `MLX`, `MLXNN`, `MLXFast` | pins `.upToNextMajor(from: "0.30.6")`, satisfied by the local override |
+| `thirdparty/mlx-audio-swift` | yes — `MLX`, `MLXNN`, `MLXFast` | pins `.upToNextMajor(from: "0.33.0")`, satisfied by the local override |
 | `thirdparty/llamacpp_swift` | no | `mlx-swift` dependency is commented out |
 | `thirdparty/WhisperKit` | no | only a comment mentions `mlx-swift` |
 | `libs/imagegen/` (FLUX.2, app code) | yes — imports `MLX` directly | runs the binary / ternary Bonsai image checkpoints through the 1/2-bit affine kernels |
@@ -315,7 +327,13 @@ xcodebuild test -scheme mlx-swift-Package -destination "platform=macOS" \
 Always pass `-derivedDataPath`: without it the products land in `thirdparty/mlx-swift/build`, and the next
 `tools/update-mlx.sh` fails on `mkdir build`.
 
-Last run: 2026-10-30, both axes moved (Swift 0.33.0 / core v0.32.4). `QuantizationTests` **11/11** on the new base;
+Last full run: 2027-01-01, both axes moved (Swift 0.33.1 / core v0.32.5). `QuantizationTests` **12/12** on the new base;
+`mlx-swift-lm` `swift build` OK, `swift test --filter "ToolTests|TokenStreamDecoder|ChatTests"` 133 passed (2 known
+issues, upstream's MiniCPM5 CDATA cases), fork-patch suites 105 passed. `Package.resolved` count: 74 pins, unchanged. iOS and macOS
+schemes: both build. MLX model regression against the 2027-01-01 baselines: generate 27/0/0, tool-call 17/0/2 (standing skips), reasoning
+19/0/0, Mac-only rows 3 rows, every mode passes. Audio (`run_audio_tests.py`): 29/0/0 and Ming 1/0/0. FLUX.2 parity on macOS: 40 passed with the VLM long-prompt suite, 12 standing skips.
+
+Previous full run: 2026-10-30, both axes moved (Swift 0.33.0 / core v0.32.4). `QuantizationTests` **11/11** on the new base;
 `mlx-swift-lm` `swift build` OK and `swift test --filter "ToolTests|TokenStreamDecoder|ChatTests"` 119 passed; macOS
 scheme built. MLX model regression (Swift engine): generate **24 / 0 / 0** (`20261030-162448`) and tool-call
 **16 / 0 / 2** (`20261030-163203`), no regressions against the 2026-10-25 baselines; the four Bonsai rows (1-bit
@@ -396,6 +414,7 @@ regression on the next merge.
 | 2026-11-27 | `tag-20261127` (merge `6863829`) | `0.33.0` (`7ede4fd6`) / `v0.32.4` (`36969c094`) | No version move — PrismML patch unaffected. 29 upstream commits (Bonsai 2 / 2.5 Hadamard-rotated checkpoints #835, rotating-cache rewind reserve #727, Qwen 3.5 unclosed-parameter tool calls, Qwen VL resize parity, GLM-OCR small-image upscale, LFM3 `validate(tokenizer:)`). One conflict: `ChatSession.swift` restoreCheckpoint now uses the fork's rank-preserving `reducedInput`. **Forced dependency:** LFM3's tokenizer check needs swift-transformers #397/#398, so `wangqi/swift-transformers` moved 1.2.0 → 1.4.0 (`8ea05e0`, platforms patch kept in both manifests; yyjson 0.12.0 → 0.13.0 in the app's Package.resolved). Gate: `swift test` 130 pass, both app schemes build, regression generate 28/0/0 iOS + 31/0/0 Mac, tool-call 18/0/2 iOS + 19/0/2 Mac, reasoning 20/0/0 iOS + 21/0/0 Mac, no REGRESSED; FLUX.2 prompt encoder 13/13. |
 | 2026-12-04 | `tag-20261204` (merge `5044756`) | `0.33.0` (`7ede4fd6`) / `v0.32.4` (`36969c094`) | No version move — PrismML patch unaffected. 31 upstream commits (Qwen4Exp #818, Inkling 2 #821, LFM3-VL #781, Ripple-65B #789, Qwen3 rerankers #676, KVCacheStart #858/#704, TurboQuant fused-SDPA prefill #717, compiled SwiGLU #854/#863, speculative drafter registry #825/#837, GenerationEstimator #748/#852). Conflicts: `ChatSession.swift` — upstream `promptSuffix(from:)` absorbs the fork's `reducedInput` (dropped); `Load.swift` — upstream symlink-resolving `contentsOfModelDirectory` kept, errors still mapped to `ModelLoadError.directoryNotAccessible`. **Fork patch:** `"qwen4_moe"` → Qwen4Exp in `LLMModelFactory.swift` (`20989ed`, `Qwen4ExpTests.testRegistryCreatesModelForQwen4MoECheckpoint`) so unsloth's Qwen4-35B-A3B MLX 4-bit loads (Mac only, no catalogue row). Gate: `swift test` 130 pass, both app schemes build, regression generate 27/0/0 iOS + 31/0/0 Mac, tool-call 17/0/2 iOS + 19/0/2 Mac, reasoning 19/0/0 iOS + 21/0/0 Mac, all identical to baseline; Qwen4-35B-A3B generate + tool-call PASS on the Mac test host. |
 | 2026-12-08 | `tag-20261208` (merge `259118c` + PR merge `280d83b`) | `0.33.0` (`7ede4fd6`) / `v0.32.4` (`36969c094`) | No version move (swift-jinja 3.2.1 renders Qwen4's template; mlx-swift#532 only matters for M5 SDPA at prefill chunks >= 1024, every MLX row uses n_batch <= 256). 14 upstream commits (file-backed embeddings #708, LFM2-VL vision/processor #709, unclosed think before tool call #707, cancelled-prefill cache #875, async tool calls #843, evict #713, Qwen3-VL embeddings #665, Inkling 2 drafter registration #868, RotatingKVCache window mask #884, and others). **Carried open upstream PR #870** (aleroot, head `27e2571`, Qwen4 MoE: QSA sparse decode/prefill kernels, compiled decode, LLM+VLM, MTP drafters, backbone in `MLXLMCommon/Models/Qwen4Exp.swift`); when it merges upstream, take upstream's version whole. Conflicts: `ChatSession.swift` took upstream #843; `LFM2VL.swift` kept 4 fork patches on upstream's rewrite (flat tool specs kept: the template inserts `tool | tojson`), upstream test `imageTextInAToolSpecIsText` adapted to the flat spec; `LLMModelFactory.swift` fork `qwen4_moe` line absorbed by #870. Markers 91 -> 94. Qwen4-35B-A3B-MLX-4bit now loads through the VLM factory (`Qwen4MoE`, predictVLM; user kept it). Long-context bench (Qwen4, step 256, M4 Pro 64 GB): decode 7.5 -> 48.5 tok/s at 125K, 19.2 -> 52.1 at 32K, 46.9 -> 56.1 at 1K; prefill 257 -> 533 at 125K. Gate: `swift test` Qwen4/Tool/Chat/LFM2VL 60 XCTest + 153 Swift Testing pass, both app schemes build, regression generate 27/0/0 iOS + 33/0/0 Mac, tool-call 17/0/2 iOS + 20/0/2 Mac, reasoning 19/0/0 iOS + 22/0/0 Mac, all identical to the 2026-12-04 baselines; Qwen4 generate (text + image), tool-call and reasoning PASS on the Mac test host. |
+| 2027-01-01 | `tag-20270101` (merge `0c2c734`) | **`0.33.1` (`4838dd679`) / `v0.32.5` (`cfc675e9e`)** | **Both axes moved, forced by #887** (`MLXArray.updateCount`, mlx-swift#535); rebased mlx-swift onto 0.33.1 and mlx core onto v0.32.5, re-applied the PrismML patch, regenerated the quantized shaders. New fix `7481cabe6`: upstream #4741 reordered the `affine_qmv*` template list without a conflict. 54 upstream commits (`880ad78..e186200`). **PR #870 (Qwen4 MoE) is merged upstream; the carry is gone**, upstream's files taken whole, no Qwen4 delta of ours left. 10 conflicts; `Load.swift` keeps upstream's load cancellation and our bits guard; upstream test `testCustomMessageGeneratorsPreserveToolMetadata` restored. Markers 96 -> 96. Gate: every sweep equals its baseline, both apps build, FLUX.2 parity passes. |
 
 ---
 
